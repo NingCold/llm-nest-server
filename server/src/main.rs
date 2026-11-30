@@ -44,22 +44,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     std::fs::create_dir_all(&attachments)?;
     let attachments = attachments.canonicalize()?;
-    let web_dir = PathBuf::from(std::env::var("CLOUD_WEB_DIR").unwrap_or_else(|_| "web".into()))
-        .canonicalize()?;
-    if !web_dir.join("index.html").is_file() {
-        return Err("请先构建 Web 界面".into());
-    }
     let mail = auth::Mailer::from_env()?;
-    if attachments.starts_with(&web_dir) || web_dir.starts_with(&attachments) {
-        return Err("附件与网页文件须分开存放".into());
-    }
     if let Some(outbox) = mail.outbox_path() {
         let outbox = outbox.canonicalize()?;
-        if outbox.starts_with(&web_dir)
-            || web_dir.starts_with(&outbox)
-            || outbox.starts_with(&attachments)
-            || attachments.starts_with(&outbox)
-        {
+        if outbox.starts_with(&attachments) || attachments.starts_with(&outbox) {
             return Err("测试收件箱须使用独立私有目录".into());
         }
     }
@@ -85,7 +73,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         public_url,
         mail,
     });
-    let result = axum::serve(listener, cloud_server::router(state, web_dir))
+    let result = axum::serve(listener, cloud_server::router(state))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

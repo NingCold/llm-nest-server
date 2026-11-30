@@ -1,3 +1,4 @@
+mod account_site;
 pub mod auth;
 pub mod chat;
 pub mod consciousness;
@@ -160,7 +161,7 @@ async fn boundary(State(state): State<Arc<Boundary>>, request: Request, next: Ne
     response
 }
 
-pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
+pub fn router(state: Arc<AppState>) -> Router {
     let boundary_state = Arc::new(Boundary {
         origin: state.public_url.clone(),
         auth_window: Mutex::new((Instant::now(), 0)),
@@ -179,12 +180,8 @@ pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .fallback(|| async { AppError::not_found() })
         .layer(middleware::from_fn_with_state(boundary_state, boundary));
     Router::new()
+        .merge(account_site::routes())
         .route("/health", axum::routing::get(|| async { "ok" }))
         .nest("/api", api)
-        .fallback_service(
-            tower_http::services::ServeDir::new(&web_dir).not_found_service(
-                tower_http::services::ServeFile::new(web_dir.join("index.html")),
-            ),
-        )
         .with_state(state)
 }

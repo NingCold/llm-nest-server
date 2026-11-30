@@ -6,7 +6,7 @@
 
 ## 选型
 
-采用 Matrix 的 Olm/Megolm 协议和官方加密 SDK：浏览器使用 `@matrix-org/matrix-sdk-crypto-wasm 18.9.0`，Agent 使用 `matrix-sdk-crypto`、`matrix-sdk-sqlite 0.19.1`。使用稳定的 v1 算法。Rust 为管理员历史授权打开自定义 to-device API 功能，不启用实验加密算法。SDK 管理设备签名、Olm 会话、Megolm 发送链及入站历史密钥；应用负责现有账号权限、设备确认、可靠保存、投递和资料冲突。
+采用 Matrix 的 Olm/Megolm 协议和官方加密 SDK：桌面和 Android 使用 `@matrix-org/matrix-sdk-crypto-wasm 18.9.0`，Agent 使用 `matrix-sdk-crypto`、`matrix-sdk-sqlite 0.19.1`。使用稳定的 v1 算法。Rust 为管理员历史授权打开自定义 to-device API 功能，不启用实验加密算法。SDK 管理设备签名、Olm 会话、Megolm 发送链及入站历史密钥；应用负责现有账号权限、设备确认、可靠保存、投递和资料冲突。
 
 选择它主要因为本项目需要多设备、长久历史与恢复。SimpleX 的连接和安全码设计值得参考，但其消息中继和设备存储模式与现有云端历史不同；MLS/OpenMLS 更适合以成员变更驱动的群组，但历史恢复与账号设备管理仍需另外建设。本次不移植 Matrix 社交服务器，也不自行设计棘轮协议。
 
@@ -15,11 +15,11 @@
 ## 身份与密文
 
 - 内部 Matrix 用户标识为 `@<账号 UUID>:llmn`，聊天房间为 `!<窗口 UUID>:llmn`。这些是加密 SDK 的名字，不改变原账号或唯一私聊。
-- 每个浏览器安装或 Agent 产生独立设备 UUID，不能复制活动 SDK 数据库来建立第二设备。节点设备同时受当前 AI 绑定版本约束。
+- 每个客户端安装或 Agent 产生独立设备 UUID，不能复制活动 SDK 数据库来建立第二设备。节点设备同时受当前 AI 绑定版本约束。
 - 公开设备钥和交叉签名钥采用 SDK 原始 JSON。首次创建身份前查询云端；已有身份时必须解锁原设备、由可信设备授权或恢复，不重新生成身份替换旧身份。
 - 发送只向已验证设备分享会话；首次联系人或 AI 身份须核对指纹，变化须重新确认。登录和节点配对不自动完成加密信任。
 - `sealed` 的结构为 `{version:1, roomId, sender, deviceId, eventId, content, deviceKeys, signatures}`；`content` 是 SDK 输出的 `m.room.encrypted` 内容，`deviceKeys` 为设备公开的 `{ed25519,curve25519}`，不含秘密。正文 `text` 在传输与云端存储中为空。
-- 对完整封装去除 `signatures` 后使用 Matrix canonical JSON，再由 SDK `sign` 生成账号主密钥和设备密钥两份签名。接收端先取得已独立核验的账号主公钥，验证主签名，再用其中签认的设备 Ed25519 公钥验证设备签名；同时核对 Curve25519 公钥及设备 ID 与 SDK 密文一致。Web 验签使用 `@noble/curves`，Rust 使用 SDK 的 vodozemac；不自行实现签名算法。
+- 对完整封装去除 `signatures` 后使用 Matrix canonical JSON，再由 SDK `sign` 生成账号主密钥和设备密钥两份签名。接收端先取得已独立核验的账号主公钥，验证主签名，再用其中签认的设备 Ed25519 公钥验证设备签名；同时核对 Curve25519 公钥及设备 ID 与 SDK 密文一致。客户端验签使用 `@noble/curves`，Rust 使用 SDK 的 vodozemac；不自行实现签名算法。
 - 所有新增密文写入由服务端核对真人设备已准入或节点绑定有效，并校验固定设备的 Ed25519、Curve25519、账号主钥及完整封装双签。封装内外必须指向同一设备和发送公钥。只读旧历史不要求原设备今天仍获准入。
 - 这两份签名对新消息和恢复历史都必需。Matrix 标准历史备份导入后不保留原 Olm 投递的发送设备认证，因此 SDK 的 `CrossSigned` 解密设置会拒绝这种恢复记录。应用先完成上述强制双签核验，再由 SDK 检查密文并解密；不修改 SDK 的 imported 状态、不假造原投递证明，也没有缺签名时的降级路径。账户主密钥尚未核验或恢复秘密未获授权时不能发送或读回内容。
 - SDK 加密事件类型固定为 `com.llmn.content.v1`。内部正文为 `{version:1, server, kind, conversationId, messageId, senderId, revision, text, replyTo, mentions, runId, sequence}`。`server` 是标准化 HTTPS origin；`kind` 为 `message`、`delta`、`resource` 或 `contactIntent`；附件、来源和窗口版本绑定见下文。未适用字段用 null，mentions 用数组。分页和预览先核对请求指定的窗口，再将签名正文与消息标识、修订和流片段逐项核对。同一站点、账号和窗口的强制加密起点只可提前；旧历史完成转换后，不再接受任何位置的明文。创建消息必须由发送方先生成 messageId；事件 ID 使用 `$<messageId>.<revision>.<sequence或final>`。发送前读到的窗口 revision 可作为签名内层的受众版本；云端 position 和服务器生成时间不伪装为发送端已签认的值。
@@ -43,7 +43,7 @@
 | `GET /crypto/backup/keys` | 当前版本的标准 `{rooms:{roomId:{sessions:...}}}`；keysBackup 上传同一形状，携带 version |
 | `GET/PUT /crypto/recovery` | `{version, ciphertext}`；PUT 另带 deviceId、expectedVersion，原版本与相同密文重试幂等，旧恢复版本不覆盖新版本。ciphertext 为 base64 的 Matrix 附件加密字节；恢复秘密绝不在这个对象内 |
 
-keysUpload、keysQuery、keysClaim、signatures、signingKeys 的 body 为标准 Matrix 请求。toDevice 使用 `{event_type,txn_id,messages}`；Web 从 SDK 请求补齐前两项。密文按 requestId 去重。设备初次上传必须自签包括算法、Ed25519 与 Curve25519 公钥的完整记录；一次性和后备钥也用固定设备钥签名。重复上传仅更新有效的自签，不能覆盖其他端的背书。独立的 signatures 请求以库中规范对象为准：同账号设备由自签名钥背书，核验联系人的账号主钥用提交者的用户签名钥；新增或替换的签名必须可验证。
+keysUpload、keysQuery、keysClaim、signatures、signingKeys 的 body 为标准 Matrix 请求。toDevice 使用 `{event_type,txn_id,messages}`；客户端从 SDK 请求补齐前两项。密文按 requestId 去重。设备初次上传必须自签包括算法、Ed25519 与 Curve25519 公钥的完整记录；一次性和后备钥也用固定设备钥签名。重复上传仅更新有效的自签，不能覆盖其他端的背书。独立的 signatures 请求以库中规范对象为准：同账号设备由自签名钥背书，核验联系人的账号主钥用提交者的用户签名钥；新增或替换的签名必须可验证。
 
 管理员历史授权只含 AI 当前加入的加密聊天的历史钥。Agent 单独核验管理员设备；角色、记忆、摘要和摘要设置仍按各自受众分发。请求另带 `llmn_purpose:"aiAdminHistory"`、`llmn_chat_revisions:{窗口UUID:修订字符串}` 与 `llmn_audience_revision`（profile 受众修订）。服务器在入队、请求重放及收件时核对授权与修订；路由字段不交给 Matrix SDK。
 
@@ -57,7 +57,7 @@ keysUpload、keysQuery、keysClaim、signatures、signingKeys 的 body 为标准
 
 恢复采用 SDK 的标准历史密钥备份和 SecretsBundle。建立 backup 私钥后，SecretsBundle 含交叉签名私钥及 backup 私钥；用 SDK 的 Matrix 附件加密封装一次，将密文字节存 recovery，将完整解密信息保存为用户下载的恢复文件。恢复文件还记录服务器、账号、恢复版本；文件含秘密，不能当普通聊天导出。每次历史更新上传 SDK 加密的历史钥，不改恢复文件。轮换恢复材料时生成新版本并要求保存新文件。新设备恢复后产生新设备身份、导入 SecretsBundle 和入站历史钥，不复制旧 Olm 活动会话。
 
-可信设备授权也可通过经指纹确认的 Olm to-device 密文传送 SecretsBundle/历史钥；禁止明文的秘密请求。AI 首次节点身份及管理员设备相互核对后才能分享恢复资料。恢复设备查询历史发送者公钥后，由恢复的 user-signing 签名链重新认可原有联系人；查询不等于信任，陌生或替换的主密钥仍须重新核验。恢复或解锁失败必须显示原因，不尝试登录密码或明文回退。Web 使用独立本机解锁口令保护 SDK IndexedDB；节点私有目录保管 SDK 数据库和本机解锁材料。
+可信设备授权也可通过经指纹确认的 Olm to-device 密文传送 SecretsBundle/历史钥；禁止明文的秘密请求。AI 首次节点身份及管理员设备相互核对后才能分享恢复资料。恢复设备查询历史发送者公钥后，由恢复的 user-signing 签名链重新认可原有联系人；查询不等于信任，陌生或替换的主密钥仍须重新核验。恢复或解锁失败必须显示原因，不尝试登录密码或明文回退。客户端使用独立本机解锁口令保护 SDK IndexedDB；节点私有目录保管 SDK 数据库和本机解锁材料。
 
 `/crypto/sync` 另接受可选 `deviceListsVersion`，返回 opaque 字符串 `llmn_device_lists_version`。版本匹配时 `device_lists.changed` 为空，其他同步内容照常返回；缺失或不匹配时仍列出全部 active 账号，保持旧客户端行为，不改变账号停用后的公钥查询语义。`after` 和 `next_batch` 仍只表示 to-device 游标。
 
@@ -67,7 +67,7 @@ keysUpload、keysQuery、keysClaim、signatures、signingKeys 的 body 为标准
 
 客户端独立本机口令用于打开原 SDK 密钥库，不尝试账号登录密码，不因解锁失败创建新身份。自动解锁默认关闭，开启前必须以原口令成功校验已打开的 SDK 库，并复核本机设备可信及恢复文件已确认。材料按服务器、真人账号及本机 SDK 设备隔离，绝对有效 30 天。登录会话的 `rememberLogin` 与该设置互相独立，认证到期规则见[账号设计](accounts.md#登录会话与本机解锁)。
 
-Windows 原生端通过当前用户 DPAPI 保护保存的口令，解锁时经专用 IPC 交给客户端打开 SDK，不放入普通配置 DTO 或日志。Web 使用 Web Crypto 产生不可导出的 AES-GCM 密钥，在 IndexedDB 保存密钥与封装口令，附加认证数据绑定材料范围及到期时间。不可导出不代表同一浏览器资料中的应用无法使用密钥；此方案不承诺抵御能使用该资料的人。非 Windows 原生端明确返回不支持，不提供明文降级路径。本批没有生物识别或 WebAuthn。
+Windows 原生端通过当前用户 DPAPI 保护保存的口令，解锁时经专用 IPC 交给客户端打开 SDK，不放入普通配置 DTO 或日志。非 Windows 原生端明确返回不支持，不提供明文降级路径。本批没有生物识别或 WebAuthn。
 
 `autoUnlockInfo(accountId)` 读取设置并清理已到期材料，`expiresAt` 为 Unix 毫秒；查询不发送 SDK 状态变更事件。`enableAutoUnlock` 校验原口令后保存，`disableAutoUnlock` 删除自动材料，`unlockManually` 成功后清除手动暂停。`pauseAutoUnlock` 在关闭 SDK 前保存暂停标记，刷新和重启不得自动绕过。到期检查及清理是应用行为，不宣称密钥具备密码学到期能力。
 
@@ -83,7 +83,7 @@ Windows 原生端通过当前用户 DPAPI 保护保存的口令，解锁时经�
 
 同机发送的 `keyMessages` 和返回 DirectView 中的同名字段，携带官方 Olm to-device 请求 `{event_type,txn_id,messages}`。本机 Agent 从已授权的真人身份派生 sender，客户端从已绑定 AI 身份派生 sender，两端只读取自己的收件设备，并先由 SDK 处理密钥包，再解开正文。原请求持久保存，联网后沿用原 txn/request ID；本机密钥投递记录不依赖云端回执存活。断网前必须已核验设备并建立 Olm 会话，缺少这一准备时明确提示联网，不改走明文。
 
-本机密钥投递没有云端 OTK 库存和 fallback 状态，缺失信息必须保持“未知”，不能当作库存为 0。Web 用官方 `receiveSyncChangesMsc4186`、Agent 用 `receive_sync_changes_msc4186` 处理本机事件，空计数保持未知，fallback 状态不提供，且不推进云端游标。真实云端 sync 仍使用服务器实际计数，明确返回 0 时 SDK 必须照常补库；不能为了避免本机重复补库而忽略真实的 0 或关闭上传。否则反复处理本机密钥包可能不断生成新 OTK，使服务器残留无法与设备私钥匹配的旧公钥，影响后续设备建立 Olm 会话。
+本机密钥投递没有云端 OTK 库存和 fallback 状态，缺失信息必须保持“未知”，不能当作库存为 0。桌面端用官方 `receiveSyncChangesMsc4186`、Agent 用 `receive_sync_changes_msc4186` 处理本机事件，空计数保持未知，fallback 状态不提供，且不推进云端游标。真实云端 sync 仍使用服务器实际计数，明确返回 0 时 SDK 必须照常补库；不能为了避免本机重复补库而忽略真实的 0 或关闭上传。否则反复处理本机密钥包可能不断生成新 OTK，使服务器残留无法与设备私钥匹配的旧公钥，影响后续设备建立 Olm 会话。
 
 ## 群历史、附件与接续
 

@@ -6,10 +6,9 @@
 
 ## 本机启动
 
-先准备独立 PostgreSQL 数据库和已核验的 Web 静态产物，设置下表的数据库、公开来源、附件与邮件配置，再启动：
+先准备独立 PostgreSQL 数据库，设置下表的数据库、公开来源、附件与邮件配置，再启动：
 
 ```bash
-export CLOUD_WEB_DIR=/absolute/path/to/verified-web
 cargo run -p cloud-server --locked
 ```
 
@@ -19,8 +18,7 @@ cargo run -p cloud-server --locked
 | --- | --- |
 | `CLOUD_DATABASE_URL` | PostgreSQL 连接串；启动自动运行顺序迁移 |
 | `CLOUD_PUBLIC_URL` | 页面公开来源，例如 https://chat.example，不含路径、查询、账号或片段；本机开发允许 localhost HTTP |
-| `CLOUD_ATTACHMENTS_DIR` | 附件持久目录，与静态网页和测试收件箱分开 |
-| `CLOUD_WEB_DIR` | 静态目录，默认 `web` |
+| `CLOUD_ATTACHMENTS_DIR` | 附件持久目录，与测试收件箱分开 |
 | `CLOUD_BIND` | 监听地址，默认 `127.0.0.1:8787` |
 | `CLOUD_REQUIRE_ENCRYPTION` | 拒绝明文写入，默认 `false`；启用前完成存量转换与恢复核对 |
 | `CLOUD_SMTP_HOST`、`CLOUD_SMTP_FROM` | 邮件发送配置；可配 `CLOUD_SMTP_PORT`、`CLOUD_SMTP_USERNAME`、`CLOUD_SMTP_PASSWORD` |
@@ -30,7 +28,7 @@ cargo run -p cloud-server --locked
 
 ## 存储与安全边界
 
-部署入口为 [Dockerfile](Dockerfile) 和 [Compose](deploy/compose.yaml)。仅向授权内网提供 HTTPS；数据库与应用端口不直接公开，测试收件箱不得置于静态目录。
+部署入口为 [Dockerfile](Dockerfile) 和 [Compose](deploy/compose.yaml)。仅向授权内网提供 HTTPS；数据库与应用端口不直接公开，测试收件箱不对外提供。站点根路径只提供账号服务，静态资源编入程序，不挂载私有文件目录。
 
 启用 sealedV1 后，聊天、附件和 AI 资料由授权端加解密；服务器保存密文、公开设备信息、密钥投递和加密恢复资料，不持有解密秘密。`CLOUD_REQUIRE_ENCRYPTION` 拒绝明文路径，不能代替旧记录转换或恢复核对。切换步骤见[部署说明](deploy/README.md#切换为强制加密)。
 

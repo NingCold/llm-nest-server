@@ -6,12 +6,13 @@
 
 聊天的 `sealedV1`、Matrix 公钥与设备信箱、恢复密文和 AI 资料 CAS 接口集中见[加密契约](crypto-contract.md)。启用后新消息必须携带密文封装，正文为空；流式、结果与同机补传不允许明文回退。旧未启用窗口沿用普通接口。群、附件、跨窗引用和约定复用同一加密格式；完整搜索和导出在授权客户端解密完成。旧历史由专用迁移入口分项转换，协议与冻结、恢复验读规则见加密契约；正式切换使用 `CLOUD_REQUIRE_ENCRYPTION` 拒绝明文写入。
 
-默认 CloudApp 使用 `cloud-server` 的 `/api`，与保留的本地 `/api/social` 是两套不同契约。所有聊天操作者取登录会话，不接受客户端 senderId/operatorId。浏览器使用同源 HttpOnly Cookie；桌面经原生网络层保管 Cookie，默认只在内存，显式保持登录后可在 Windows 使用当前用户 DPAPI 持久保存，不交给网页脚本。修改请求带 `X-LLMN-Client: 1`，服务器检查来源与跨站请求。JSON 业务错误为 `{code,message}`，常用状态为 400、401、403、404、409、500；入口解析错误沿用 HTTP 状态。
+默认 CloudApp 使用 `cloud-server` 的 `/api`，与保留的本地 `/api/social` 是两套不同契约。所有聊天操作者取登录会话，不接受客户端 senderId/operatorId。桌面经原生网络层保管 Cookie，默认只在内存，显式保持登录后可在 Windows 使用当前用户 DPAPI 持久保存，不交给网页脚本。修改请求带 `X-LLMN-Client: 1`，服务器检查来源与跨站请求。JSON 业务错误为 `{code,message}`，常用状态为 400、401、403、404、409、500；入口解析错误沿用 HTTP 状态。
 
 | 用途 | 方法与路径（省略 `/api`） |
 | --- | --- |
 | 邀请注册 / 修正邮箱 / 重发验证 | POST `/auth/register`；PATCH `/auth/registration`；POST `/auth/resend` |
-| 验证邮箱 / 登录 / 退出 | POST `/auth/verify`；POST `/auth/login`；POST `/auth/logout` |
+| 仅验证邮箱，不创建会话 | POST `/auth/verify-email`，`{token}`；成功返回 204 |
+| 验证邮箱并登录 / 登录 / 退出 | POST `/auth/verify`；POST `/auth/login`；POST `/auth/logout` |
 | 密码找回 / 重置 | POST `/auth/forgot`；POST `/auth/reset` |
 | 当前账号 / 修改公开资料 | GET / PATCH `/me` |
 | 登录会话 / 撤销会话 | GET `/auth/sessions`；DELETE `/auth/sessions/{id}` |
@@ -31,7 +32,7 @@
 | 在线节点记忆与摘要 | POST `/chat/conversations/{id}/ai/{aiId}/consciousness` |
 | 持久变更提示 SSE | GET `/chat/events?after=…` |
 
-`POST /auth/login` 和 `POST /auth/verify` 的 JSON 均接受可选布尔 `rememberLogin`，缺省为 false。false 时服务端会话绝对有效 8 小时，Web 不设置持久 Cookie 的 Max-Age，桌面仅保管进程内会话；true 时服务端会话及持久 Cookie 绝对有效 30 天，普通请求和 `/me` 不滑动续期。Windows 原生仅在本次请求明确选择 true 且服务端返回有效持久会话时，才用当前用户 DPAPI 保存令牌；不能从旧服务的持久 Cookie 反推用户同意。非 Windows 原生端暂不支持保持登录。重启先联网验证保存的会话，未登录与过期不进入旧账号聊天。
+`POST /auth/login` 和 `POST /auth/verify` 的 JSON 均接受可选布尔 `rememberLogin`，缺省为 false。false 时服务端会话绝对有效 8 小时，Cookie 不设置 Max-Age，桌面仅保管进程内会话；true 时服务端会话及持久 Cookie 绝对有效 30 天，普通请求和 `/me` 不滑动续期。Windows 原生仅在本次请求明确选择 true 且服务端返回有效持久会话时，才用当前用户 DPAPI 保存令牌；不能从旧服务的持久 Cookie 反推用户同意。非 Windows 原生端暂不支持保持登录。重启先联网验证保存的会话，未登录与过期不进入旧账号聊天。
 
 原生自动解锁另提供以下 IPC，不属于云端 HTTP 接口，且不由保持登录自动开启。`cloud_unlock_support` 返回当前平台是否支持；其他三个命令均复核当前已在线确认的真人身份：
 

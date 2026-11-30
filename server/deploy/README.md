@@ -20,20 +20,29 @@ docker image inspect llmn-server:v0.1.2
 
 ## 从源码准备镜像
 
-客户端先构建 Web，将明确版本的静态产物和 SHA-256 清单交给服务端。Docker 不直接读取客户端目录，也不编译 Agent。在服务端仓库准备独立构建目录：
+当前源码的镜像独立构建；账号页直接编入二进制。在服务端仓库准备空的构建目录：
 
 ```sh
 cargo about generate --manifest-path server/Cargo.toml --target x86_64-unknown-linux-gnu --locked --fail --config scripts/licenses/about.toml --output-file /path/to/THIRD-PARTY-NOTICES.txt scripts/licenses/notices.hbs
-WEB_VERSION=0.1.2  # 换成待验 Web 包的确切版本
-python scripts/prepare-cloud-context.py --third-party-notices /path/to/THIRD-PARTY-NOTICES.txt --web-artifact "/path/to/web-artifact/llmn-web-$WEB_VERSION.tar.gz" --web-manifest /path/to/web-artifact/web-manifest.json --web-version "$WEB_VERSION" --output /path/to/cloud-context
+python scripts/prepare-cloud-context.py --third-party-notices /path/to/THIRD-PARTY-NOTICES.txt --output /path/to/cloud-context
 docker build --tag llmn-server:local-reviewed /path/to/cloud-context
 ```
 
-使用 cargo-about 0.9.3 联网取得上游许可原文；发布工作流校验工具的官方 SHA-256。镜像的 `/usr/share/doc/llmn-server/` 包含项目 LICENSE、NOTICE 和 Rust 依赖声明，Web 声明随 Web 文件保留，Debian 运行库的版权文件在 `/usr/share/doc/`。
+使用 cargo-about 0.9.3 联网取得上游许可原文；发布工作流校验工具的官方 SHA-256。镜像的 `/usr/share/doc/llmn-server/` 包含项目 LICENSE、NOTICE 和 Rust 依赖声明，Debian 运行库的版权文件在 `/usr/share/doc/`。
 
-确认清单内的 Web 版本正是准备构建的版本；打包和准备上下文各用一个空目录。脚本核对版本、摘要和归档路径，并要求 Rust 声明及 Web 包根目录的 `LICENSE.txt`、`NOTICE.txt`、`THIRD_PARTY_NOTICES.txt` 均非空。
+构建上下文复制本仓受 Git 跟踪的服务端源码、账号页面和许可，并保留 Cargo.toml、Cargo.lock。Docker 按锁文件获取依赖。部署时将 `CLOUD_SERVER_IMAGE` 设为实际镜像名。
 
-构建上下文保留 Web 清单，只从 `server` 和 `crates/social` 复制受 Git 跟踪的源码，并原样保留 Cargo.toml、Cargo.lock。Docker 构建时按锁文件获取独立的连接器及依赖。将上下文复制到构建机即可构建。部署时把 `CLOUD_SERVER_IMAGE` 设为实际镜像名，并记录服务端、Web 和 Agent 的固定版本与摘要。
+### 从含网页聊天的站点升级
+
+保留旧镜像、数据库、附件和原浏览器资料。若站点仍运行使用 v1 的 Alpha，且浏览器是用户唯一的可信设备，先在原站点地址升级到**仍含网页聊天的 0.1.2 配套版本**。按[旧设备登记流程](../../docs/legacy-device-recovery.md)核实本人并登记设备；不能核实身份时保留只读历史，不凭旧文件授予新设备权限。
+
+在可用的 0.1.2 网页端完成以下步骤，再切换到仅提供账号页的服务端：
+
+1. 从原可信设备授权桌面或 Android 客户端，或使用当前 v2 恢复文件。在新客户端确认能读回原有聊天，再核对一条新消息。
+2. 在原浏览器另存未发出的草稿，并核对发送结果未知的消息；这些资料不会随登录迁移。只有 v1 文件时，按[旧设备与恢复文件迁移](../../docs/legacy-device-recovery.md)读取对应旧历史。
+3. 确认受影响的用户已迁移再切换镜像。不要先清理浏览器数据、撤销原设备或更换站点来源。旧配置中的 `CLOUD_WEB_DIR` 在新服务中不再使用。
+
+新版本的站点首页提供注册、找回密码和客户端下载；旧邀请及邮件链接仍可打开。聊天在桌面或 Android 客户端继续。
 
 ## 准备目录与证书
 
@@ -82,7 +91,7 @@ docker compose --env-file /srv/llmn-test/private/cloud.env -f /srv/llmn-test/dep
 
 用前文的 Compose 启动命令重新创建 app，以专用账号确认能收到注册验证和重置密码两种邮件。变量用途见[服务配置](../README.md)。
 
-桌面测试连接可在启动进程时设置 `CLOUD_CA_CERT_FILE=/绝对路径/ca.crt`，无需关闭证书校验。网页使用浏览器自己的证书信任设置。客户端里填写与证书一致的 HTTPS 地址。
+桌面测试连接可在启动进程时设置 `CLOUD_CA_CERT_FILE=/绝对路径/ca.crt`，无需关闭证书校验。浏览器打开账号页时使用自己的证书信任设置。客户端里填写与证书一致的 HTTPS 地址。
 
 ## 复验与备份
 

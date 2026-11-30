@@ -6,18 +6,6 @@ on:
         description: Existing v<server version> tag (empty builds a candidate only)
         required: false
         type: string
-      web_version:
-        description: Exact client Web version
-        required: true
-      web_url:
-        description: Permanent HTTPS URL for the released Web tar.gz
-        required: false
-      web_manifest_url:
-        description: Permanent HTTPS URL for its SHA-256 manifest
-        required: false
-      web_ci_run:
-        description: Client main CI run ID for an unpublished candidate (no release_tag or URLs)
-        required: false
 permissions:
   contents: read
 defaults:
@@ -32,7 +20,6 @@ jobs:
   image:
     permissions:
       contents: read
-      actions: read
     outputs:
       build_sha: ${{ steps.source.outputs.sha }}
     runs-on: ubuntu-24.04
@@ -46,10 +33,6 @@ jobs:
         options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       RUSTUP_TOOLCHAIN: 1.99.1
-      WEB_VERSION: ${{ inputs.web_version }}
-      WEB_CI_RUN: ${{ inputs.web_ci_run }}
-      WEB_URL: ${{ inputs.web_url }}
-      WEB_MANIFEST_URL: ${{ inputs.web_manifest_url }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -60,26 +43,12 @@ jobs:
         id: source
         run: |
           python scripts/test_release.py
-          if [[ -n "$WEB_CI_RUN" ]]; then
-            [[ "$WEB_CI_RUN" =~ ^[0-9]+$ && -z "$RELEASE_TAG" && -z "$WEB_URL" && -z "$WEB_MANIFEST_URL" ]]
-          else
-            [[ -n "$WEB_URL" && -n "$WEB_MANIFEST_URL" ]]
-          fi
           if [[ -n "$RELEASE_TAG" ]]; then
             python scripts/release.py validate --tag "$RELEASE_TAG"
           else
             python scripts/release.py validate
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Download candidate Web from successful client main CI
-        if: inputs.web_ci_run != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          client=NingCold/llm-nest
-          run=$(gh api "repos/$client/actions/runs/$WEB_CI_RUN")
-          jq -e '.status == "completed" and .conclusion == "success" and .event == "push" and .head_branch == "main" and .head_repository.full_name == "NingCold/llm-nest" and .path == ".github/workflows/ci.yml"' <<< "$run" >/dev/null
-          gh run download "$WEB_CI_RUN" --repo "$client" --name web-candidate --dir candidate-web
       - name: Prepare fixed inputs
         run: |
           rustup toolchain install 1.99.1 --profile minimal
@@ -90,15 +59,7 @@ jobs:
           tar -xzf cargo-about.tar.gz --strip-components=1 -C cargo-about-bin
           mkdir artifact
           ./cargo-about-bin/cargo-about generate --manifest-path server/Cargo.toml --target x86_64-unknown-linux-gnu --locked --fail --config scripts/licenses/about.toml --output-file artifact/THIRD-PARTY-NOTICES.txt scripts/licenses/notices.hbs
-          if [[ -n "$WEB_CI_RUN" ]]; then
-            [[ "$WEB_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.+-]+)?$ ]]
-            cp "candidate-web/llmn-web-$WEB_VERSION.tar.gz" artifact/web.tar.gz
-            cp candidate-web/web-manifest.json artifact/web-manifest.json
-          else
-            curl --fail --location --proto '=https' --proto-redir '=https' --output artifact/web.tar.gz -- "$WEB_URL"
-            curl --fail --location --proto '=https' --proto-redir '=https' --output artifact/web-manifest.json -- "$WEB_MANIFEST_URL"
-          fi
-          python scripts/prepare-cloud-context.py --web-artifact artifact/web.tar.gz --web-manifest artifact/web-manifest.json --web-version "$WEB_VERSION" --third-party-notices artifact/THIRD-PARTY-NOTICES.txt --output artifact/context
+          python scripts/prepare-cloud-context.py --third-party-notices artifact/THIRD-PARTY-NOTICES.txt --output artifact/context
       - name: Build image and save checksums
         run: |
           image="llmn-server:${RELEASE_TAG:-candidate-$GITHUB_SHA}"
@@ -111,18 +72,17 @@ jobs:
           curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 \
             http://127.0.0.1:8787/health --output artifact/health.txt
           [[ "$(cat artifact/health.txt)" == ok ]]
-          curl --fail --silent http://127.0.0.1:8787/ | cmp - artifact/context/web/index.html
+          curl --fail --silent http://127.0.0.1:8787/ | cmp - artifact/context/server/account/index.html
           docker image inspect "$image" > artifact/image-manifest.json
           docker save "$image" | gzip > artifact/llmn-server-image.tar.gz
           cp LICENSE NOTICE artifact/
-          (cd artifact && sha256sum llmn-server-image.tar.gz image-manifest.json web-manifest.json THIRD-PARTY-NOTICES.txt LICENSE NOTICE > SHA256SUMS)
+          (cd artifact && sha256sum llmn-server-image.tar.gz image-manifest.json THIRD-PARTY-NOTICES.txt LICENSE NOTICE > SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: server-image-review
           path: |
             artifact/llmn-server-image.tar.gz
             artifact/image-manifest.json
-            artifact/web-manifest.json
             artifact/THIRD-PARTY-NOTICES.txt
             artifact/SHA256SUMS
             artifact/LICENSE
@@ -149,9 +109,9 @@ jobs:
           remote_sha=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)
           [[ "$remote_sha" == "$BUILD_SHA" ]] || { echo "Release tag moved since the build" >&2; exit 1; }
           cat > release-notes.md <<'NOTES'
-          LLM-Nest Server 镜像与固定 Web 组合。
+          LLM-Nest Server 镜像内含账号注册与恢复页面。
 
-          包含镜像 tar.gz、image/web manifests、第三方许可证、LICENSE、NOTICE 与 SHA256SUMS。
+          包含镜像 tar.gz、镜像清单、第三方许可证、LICENSE、NOTICE 与 SHA256SUMS。
           维护者请核对兼容组合和部署验收后手动公开；此流程不创建 tag，不自动部署或公开 Release。
           NOTES
           if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > is-draft.txt 2>/dev/null; then

@@ -1,12 +1,8 @@
 """Artifact boundaries, using fixtures without Cargo, Docker or network."""
 import importlib.util
-import json
 from pathlib import Path
 import tempfile
 import unittest
-import tarfile
-import io
-import hashlib
 
 
 def load(name):
@@ -16,116 +12,34 @@ def load(name):
     return module
 
 
-class WebFixture:
-    @staticmethod
-    def package(dist, output, version):
-        output.mkdir()
-        archive = output / 'fixture.tar.gz'
-        with tarfile.open(archive, 'w:gz') as tar:
-            tar.add(dist / 'index.html', arcname='index.html')
-            for name in ('LICENSE.txt', 'NOTICE.txt', 'THIRD_PARTY_NOTICES.txt'):
-                entry = tarfile.TarInfo(name)
-                body = f'Fixture Web {name}'.encode()
-                entry.size = len(body)
-                tar.addfile(entry, io.BytesIO(body))
-        (output / 'web-manifest.json').write_text(json.dumps({'schemaVersion': 1, 'webVersion': version, 'sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}))
-        return archive
-web = WebFixture()
 cloud = load('prepare-cloud-context')
 
 
 class ArtifactTests(unittest.TestCase):
-    def test_archive_path_escape_is_rejected(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            notices = root / 'notices.txt'
-            notices.write_text('Fixture dependency license text')
-            for name in ('../escape', 'C:/escape', '/escape'):
-                artifact = root / 'web.tar.gz'
-                with tarfile.open(artifact, 'w:gz') as tar:
-                    entry = tarfile.TarInfo(name)
-                    entry.size = 1
-                    tar.addfile(entry, io.BytesIO(b'x'))
-                manifest = root / 'manifest.json'
-                manifest.write_text(json.dumps({'schemaVersion': 1, 'webVersion': '1.2.3', 'sha256': hashlib.sha256(artifact.read_bytes()).hexdigest()}))
-                with self.assertRaisesRegex(ValueError, 'unsafe path'):
-                    cloud.create(root / 'out', artifact, manifest, '1.2.3', notices)
-                self.assertFalse((root / 'out').exists())
-
-    def test_missing_or_empty_distribution_notices_are_rejected(self):
+    def test_context_contains_only_server_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             notices = root / 'notices.txt'
             notices.write_text('Rust dependency license text')
-            for missing in cloud.WEB_NOTICES:
-                for empty in (False, True):
-                    artifact = root / 'web.tar.gz'
-                    with tarfile.open(artifact, 'w:gz') as tar:
-                        for name in ('index.html', *cloud.WEB_NOTICES):
-                            if name == missing and not empty:
-                                continue
-                            body = b' ' if name == missing else b'fixture'
-                            entry = tarfile.TarInfo(name)
-                            entry.size = len(body)
-                            tar.addfile(entry, io.BytesIO(body))
-                    manifest = root / 'manifest.json'
-                    manifest.write_text(json.dumps({'schemaVersion': 1, 'webVersion': '1.2.3', 'sha256': hashlib.sha256(artifact.read_bytes()).hexdigest()}))
-                    with self.assertRaisesRegex(ValueError, 'missing or empty notice'):
-                        cloud.create(root / 'out', artifact, manifest, '1.2.3', notices)
-                    self.assertFalse((root / 'out').exists())
-            notices.write_text('  ')
-            with self.assertRaisesRegex(ValueError, 'Rust third-party notices are empty'):
-                cloud.create(root / 'out', artifact, manifest, '1.2.3', notices)
-
-    def test_duplicate_file_cannot_replace_verified_notice(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            archive = root / 'web.tar.gz'
-            with tarfile.open(archive, 'w:gz') as tar:
-                for name in ('index.html', *cloud.WEB_NOTICES, './NOTICE.txt'):
-                    body = b'' if name.startswith('./') else b'fixture'
-                    entry = tarfile.TarInfo(name)
-                    entry.size = len(body)
-                    tar.addfile(entry, io.BytesIO(body))
-            manifest = root / 'manifest.json'
-            manifest.write_text(json.dumps({'schemaVersion': 1, 'webVersion': '1.2.3', 'sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}))
-            notices = root / 'notices.txt'
-            notices.write_text('Rust dependency license text')
-            with self.assertRaisesRegex(ValueError, 'duplicate paths'):
-                cloud.create(root / 'out', archive, manifest, '1.2.3', notices)
-            self.assertFalse((root / 'out').exists())
-
-    def test_web_digest_version_and_context_boundaries(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            notices = root / 'notices.txt'
-            notices.write_text('Fixture dependency license text')
-            dist = root / 'dist'
-            dist.mkdir()
-            (dist / 'index.html').write_text('fixture')
-            artifact = web.package(dist, root / 'artifact', '1.2.3')
-            manifest = artifact.parent / 'web-manifest.json'
-            with self.assertRaisesRegex(ValueError, 'version mismatch'):
-                cloud.create(root / 'bad', artifact, manifest, '2.0.0', notices)
-            context = cloud.create(root / 'context', artifact, manifest, '1.2.3', notices)
-            self.assertTrue((context / 'web/index.html').is_file())
-            for name in cloud.WEB_NOTICES:
-                self.assertEqual((context / 'web' / name).read_text(), f'Fixture Web {name}')
-            self.assertEqual((context / 'LICENSE').read_bytes(), (cloud.ROOT / 'LICENSE').read_bytes())
-            self.assertEqual((context / 'NOTICE').read_bytes(), (cloud.ROOT / 'NOTICE').read_bytes())
-            self.assertEqual((context / 'THIRD-PARTY-NOTICES.txt').read_bytes(), notices.read_bytes())
-            for file in ('Cargo.lock', 'Cargo.toml'):
+            context = cloud.create(root / 'context', notices)
+            for file in ('LICENSE', 'NOTICE', 'Cargo.lock', 'Cargo.toml', 'server/account/index.html',
+                         'server/account/account.js', 'server/account/account.css', 'server/account/nest.svg',
+                         'server/src/account_site.rs'):
                 self.assertEqual((context / file).read_bytes(), (cloud.ROOT / file).read_bytes())
-            self.assertFalse((context / 'connector').exists())
-            self.assertFalse((context / 'agent').exists())
-            self.assertFalse((context / 'client').exists())
-            self.assertFalse((context / 'crates/runtime').exists())
-            import tomllib
-            workspace = tomllib.loads((context / 'Cargo.toml').read_text())['workspace']
-            self.assertEqual(workspace['members'], list(cloud.MEMBERS))
-            artifact.write_bytes(b'tampered')
-            with self.assertRaisesRegex(ValueError, 'SHA256 mismatch'):
-                cloud.create(root / 'tampered', artifact, manifest, '1.2.3', notices)
+            self.assertEqual((context / 'THIRD-PARTY-NOTICES.txt').read_bytes(), notices.read_bytes())
+            for name in ('web', 'web-manifest.json', 'target', 'connector', 'agent', 'client', 'crates/runtime'):
+                self.assertFalse((context / name).exists())
+            with self.assertRaisesRegex(ValueError, 'must be empty'):
+                cloud.create(context, notices)
+
+    def test_missing_license_text_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            notices = root / 'notices.txt'
+            notices.write_text('  ')
+            with self.assertRaisesRegex(ValueError, 'notices are empty'):
+                cloud.create(root / 'context', notices)
+            self.assertFalse((root / 'context').exists())
 
 
 if __name__ == '__main__':

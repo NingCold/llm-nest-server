@@ -50,7 +50,7 @@ Send 先在 SQLite 事务保存真人消息和 queued 回合，再返回确认�
 
 同机路线的待确认发送保留 `route:"local"`、原 requestId 与完整命令，不能在刷新后改发云端。桌面从原生登录会话确定操作者，退出、401 或切服清除内存身份；重启须联网核对会话，不提供离线重新登录。
 
-`run-managed` 在 `node.lock` 内建立私有通道，`direct-endpoint.json` 只含通道地址、实例 ID 和认证 token；普通 `run` 不创建。原生层不把 token、grant、模型 Key 或节点凭据交给网页。启用加密的窗口沿用 sealedV1 与 Olm 密钥投递；不提供局域网连接。
+`run-managed` 在 `node.lock` 内建立私有通道，`direct-endpoint.json` 只含通道地址、实例 ID 和认证 token；普通 `run` 不创建。原生层不把 token、grant、模型 Key 或节点凭据交给界面脚本。启用加密的窗口沿用 sealedV1 与 Olm 密钥投递；不提供局域网连接。
 
 ## 迁移与备份
 
@@ -91,7 +91,7 @@ Send 先在 SQLite 事务保存真人消息和 queued 回合，再返回确认�
 
 ## 本机未发送草稿
 
-草稿使用 IndexedDB，按服务器、实际真人账号和窗口隔离，默认本机明文。发送前保存完整命令与 requestId；未知结果手动重试原命令。清理浏览器/WebView 资料会删除草稿。恢复、多页面冲突和关闭协调由[客户端界面与桌面设计](https://github.com/NingCold/llm-nest/blob/main/docs/design/frontend.md)维护。
+草稿使用 IndexedDB，按服务器、实际真人账号和窗口隔离，默认本机明文。发送前保存完整命令与 requestId；未知结果手动重试原命令。清理桌面 WebView 资料会删除草稿。恢复、多页面冲突和关闭协调由[客户端界面与桌面设计](https://github.com/NingCold/llm-nest/blob/main/docs/design/frontend.md)维护。
 
 ## 备份、遗忘与回退
 

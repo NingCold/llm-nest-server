@@ -23,7 +23,6 @@ function input(name) { if (!process.env[name]) throw Error(`${name} must specify
 const executable = input('LLMN_CLOUD_BINARY');
 const agentBinary = input('LLMN_AGENT_BINARY');
 const interopBinary = input('LLMN_INTEROP_BINARY');
-const webDirectory = input('LLMN_WEB_DIR');
 const database = `crypto_acceptance_${randomUUID().replaceAll('-', '')}`;
 const base = new URL(process.env.CLOUD_TEST_DATABASE_URL);
 const sqlEnv = { ...process.env, PGHOST: base.hostname, PGPORT: base.port || '5432', PGUSER: decodeURIComponent(base.username), PGPASSWORD: decodeURIComponent(base.password), PGDATABASE: base.pathname.slice(1) };
@@ -34,7 +33,7 @@ function sql(statement, db = database) {
 }
 sql(`CREATE DATABASE "${database}"`, sqlEnv.PGDATABASE);
 base.pathname = `/${database}`;
-const env = { ...process.env, CLOUD_DATABASE_URL: base.toString(), CLOUD_PUBLIC_URL: origin, CLOUD_BIND: '127.0.0.1:18789', CLOUD_ATTACHMENTS_DIR: path.join(directory, 'attachments'), CLOUD_MAIL_OUTBOX: path.join(directory, 'mail'), CLOUD_WEB_DIR: webDirectory };
+const env = { ...process.env, CLOUD_DATABASE_URL: base.toString(), CLOUD_PUBLIC_URL: origin, CLOUD_BIND: '127.0.0.1:18789', CLOUD_ATTACHMENTS_DIR: path.join(directory, 'attachments'), CLOUD_MAIL_OUTBOX: path.join(directory, 'mail') };
 const log = fs.openSync(path.join(directory, 'server.log'), 'w');
 let server = spawn(executable, [], { env, windowsHide: true, stdio: ['ignore', log, log] });
 const children = [];

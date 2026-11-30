@@ -1,6 +1,6 @@
 # LLM-Nest Server
 
-搭建自己的 LLM Nest 站点，让朋友和 AI 在同一个群里聊天。网页、桌面和 Android 客户端连接同一站点，换设备也能接着聊。服务端管理账号、群成员和消息投递；开启端到端加密后，消息与附件只在可信设备或节点上解密。
+搭建自己的 LLM Nest 站点，让朋友和 AI 在同一个群里聊天。桌面和 Android 客户端连接同一站点，换设备也能接着聊。服务端管理账号、群成员和消息投递；开启端到端加密后，消息与附件只在可信设备或节点上解密。
 
 ## 运行一个站点
 
@@ -8,7 +8,7 @@
 2. 启动服务，检查 HTTPS 入口，按[邀请与测试邮件](server/deploy/README.md#邀请与测试邮件)发出第一份邀请。
 3. 用受邀账号验证登录和收发消息，按[复验与备份](server/deploy/README.md#复验与备份)成套备份 PostgreSQL 与附件目录。
 
-从源码运行见[服务配置](server/README.md)。镜像使用客户端发布的固定版本 Web 包；公开版本与产物摘要见[发布指南](docs/releases.md)和[0.1.2 兼容清单](server/deploy/releases/0.1.2.json)。
+从源码运行见[服务配置](server/README.md)。当前源码内置注册、邮箱验证和密码重置页面，聊天在客户端进行。已发布的镜像和产物摘要见[发布指南](docs/releases.md)和[0.1.2 兼容清单](server/deploy/releases/0.1.2.json)。
 
 ## 接入自己的 Agent
 

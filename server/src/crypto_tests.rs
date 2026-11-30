@@ -13,7 +13,7 @@ impl Api {
     async fn new(f: &Fixture) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = crate::router(f.state.clone(), std::env::temp_dir());
+        let app = crate::router(f.state.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             url,

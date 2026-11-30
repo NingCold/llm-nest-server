@@ -237,6 +237,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/auth/registration", patch(correct))
         .route("/auth/resend", post(resend))
         .route("/auth/verify", post(verify))
+        .route("/auth/verify-email", post(verify_email))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/forgot", post(forgot))
@@ -356,8 +357,18 @@ struct Token {
     remember_login: bool,
 }
 async fn verify(State(s): State<Arc<AppState>>, Json(v): Json<Token>) -> Result<Response> {
+    finish_registration(&s, &v.token, Some(v.remember_login)).await
+}
+async fn verify_email(State(s): State<Arc<AppState>>, Json(v): Json<Token>) -> Result<Response> {
+    finish_registration(&s, &v.token, None).await
+}
+async fn finish_registration(
+    s: &AppState,
+    token: &str,
+    remember: Option<bool>,
+) -> Result<Response> {
     let mut tx = s.pool.begin().await?;
-    let r=sqlx::query("SELECT r.* FROM registrations r JOIN invitations i ON i.id=r.invitation_id WHERE r.verify_hash=$1 AND r.expires_at>now() AND i.reservation_id=r.id AND i.reserved_until>now() AND NOT i.revoked AND i.consumed_at IS NULL AND i.expires_at>now() FOR UPDATE OF r,i").bind(hash(&v.token)).fetch_optional(&mut *tx).await?.ok_or_else(||AppError::bad("验证链接无效或已过期"))?;
+    let r=sqlx::query("SELECT r.* FROM registrations r JOIN invitations i ON i.id=r.invitation_id WHERE r.verify_hash=$1 AND r.expires_at>now() AND i.reservation_id=r.id AND i.reserved_until>now() AND NOT i.revoked AND i.consumed_at IS NULL AND i.expires_at>now() FOR UPDATE OF r,i").bind(hash(token)).fetch_optional(&mut *tx).await?.ok_or_else(||AppError::bad("验证链接无效或已过期"))?;
     let id = Uuid::new_v4();
     let a = account(
         sqlx::query("INSERT INTO accounts(id,name) VALUES($1,$2) RETURNING *")
@@ -378,9 +389,14 @@ async fn verify(State(s): State<Arc<AppState>>, Json(v): Json<Token>) -> Result<
         .bind(r.get::<Uuid, _>("id"))
         .execute(&mut *tx)
         .await?;
-    let t = session(&mut tx, id, v.remember_login).await?;
+    let response = if let Some(remember) = remember {
+        let t = session(&mut tx, id, remember).await?;
+        logged(s, a, t, remember)?
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    };
     tx.commit().await?;
-    logged(&s, a, t, v.remember_login)
+    Ok(response)
 }
 #[derive(Deserialize)]
 struct Login {
