@@ -596,7 +596,7 @@ pub(crate) async fn automatic(
     .fetch_optional(&mut **tx)
     .await?;
     let cursor_ai = running_ai.or(p.get::<Option<Uuid>, _>("last_ai"));
-    let candidate=sqlx::query("SELECT a.id,b.version,c.revision FROM cloud_members m JOIN accounts a ON a.id=m.account_id JOIN cloud_ai_bindings b ON b.ai_id=a.id JOIN cloud_conversations c ON c.id=m.conversation WHERE m.conversation=$1 AND a.kind='ai' AND a.status='active' AND b.handover_state='active' AND NOT (a.id=ANY($2)) AND ($3::uuid IS NULL OR a.id<>$3) ORDER BY CASE WHEN a.id>$3 THEN 0 ELSE 1 END,a.id LIMIT 1").bind(cid).bind(p.get::<Vec<Uuid>,_>("paused_ai")).bind(cursor_ai).fetch_optional(&mut **tx).await?;
+    let candidate=sqlx::query("SELECT a.id,b.version,c.revision FROM cloud_members m JOIN accounts a ON a.id=m.account_id JOIN cloud_ai_bindings b ON b.ai_id=a.id JOIN cloud_conversations c ON c.id=m.conversation WHERE m.conversation=$1 AND a.kind='ai' AND a.status='active' AND b.handover_state='active' AND b.node_id IS NOT NULL AND NOT (a.id=ANY($2)) AND ($3::uuid IS NULL OR a.id<>$3) ORDER BY CASE WHEN a.id>$3 THEN 0 ELSE 1 END,a.id LIMIT 1").bind(cid).bind(p.get::<Vec<Uuid>,_>("paused_ai")).bind(cursor_ai).fetch_optional(&mut **tx).await?;
     if let Some(a) = candidate {
         let tid = Uuid::new_v4();
         let inserted=sqlx::query("INSERT INTO cloud_node_tasks(id,ai_id,conversation,input_id,input_revision,binding_version,expires_at,conversation_revision,automatic,not_before,policy_revision,input_ids,trigger) SELECT $1,$2,$3,$4,revision,$5,$6,$7,true,$8,$9,ARRAY[$4],jsonb_build_object('type','message','messageId',$4::text,'inputIds',ARRAY[$4]) FROM cloud_messages WHERE id=$4 ON CONFLICT(ai_id,input_id) DO NOTHING").bind(tid).bind(a.get::<Uuid,_>("id")).bind(cid).bind(mid).bind(a.get::<i64,_>("version")).bind(now+Duration::minutes(5)).bind(a.get::<i64,_>("revision")).bind(now+Duration::milliseconds(800)).bind(p.get::<i64,_>("revision")).execute(&mut **tx).await?;
@@ -636,7 +636,24 @@ pub async fn tick(pool: &sqlx::PgPool, now: DateTime<Utc>) -> Result<()> {
         }
         nodes::publish(&mut tx, r.get("id")).await?;
     }
-    let invalid=sqlx::query("SELECT i.* FROM cloud_contact_intents i JOIN cloud_participation p ON p.conversation=i.conversation WHERE NOT EXISTS(SELECT 1 FROM cloud_conversations c JOIN cloud_history_migrations h ON h.id=c.history_migration WHERE c.id=i.conversation AND h.state='active') AND (i.status='pending' AND i.due_at<=$1 OR i.status IN ('claimed','executing') AND (i.expires_at<=$1 OR NOT p.enabled OR p.paused OR i.ai_id=ANY(p.paused_ai) OR i.status='claimed' AND p.quiet_until>$1)) ORDER BY i.due_at,i.id").bind(now).fetch_all(&mut *tx).await?;
+    // Unbound, pending contacts need no work until their binding or authorization
+    // changes, or their time window ends. Do not poll each such contact in Rust.
+    let invalid = sqlx::query(
+        "SELECT i.*, b.version AS binding_version, c.revision AS conversation_revision,
+                b.handover_state<>'active' AS draining
+         FROM cloud_contact_intents i JOIN cloud_participation p ON p.conversation=i.conversation
+         JOIN cloud_ai_bindings b ON b.ai_id=i.ai_id JOIN cloud_conversations c ON c.id=i.conversation
+         WHERE NOT EXISTS(SELECT 1 FROM cloud_history_migrations h WHERE h.id=c.history_migration AND h.state='active')
+           AND (i.status='pending' AND i.due_at<=$1
+                AND (b.node_id IS NOT NULL OR i.expires_at<=$1 OR NOT p.enabled OR p.paused
+                     OR i.ai_id=ANY(p.paused_ai) OR (p.quiet_action='skip' AND p.quiet_until>$1))
+                OR i.status IN ('claimed','executing') AND (i.expires_at<=$1 OR NOT p.enabled OR p.paused
+                     OR i.ai_id=ANY(p.paused_ai) OR i.status='claimed' AND p.quiet_until>$1))
+         ORDER BY i.due_at,i.id",
+    )
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await?;
     for i in invalid {
         let cid = i.get::<Uuid, _>("conversation");
         let iid = i.get::<Uuid, _>("id");
@@ -666,13 +683,7 @@ pub async fn tick(pool: &sqlx::PgPool, now: DateTime<Utc>) -> Result<()> {
             continue;
         }
         let due = i.get::<DateTime<Utc>, _>("due_at");
-        let draining: bool = sqlx::query_scalar(
-            "SELECT handover_state<>'active' FROM cloud_ai_bindings WHERE ai_id=$1",
-        )
-        .bind(i.get::<Uuid, _>("ai_id"))
-        .fetch_one(&mut *tx)
-        .await?;
-        let paused = draining
+        let paused = i.get::<bool, _>("draining")
             || p.get::<bool, _>("paused")
             || p.get::<Vec<Uuid>, _>("paused_ai").contains(&i.get("ai_id"));
         let quiet = p
@@ -687,9 +698,8 @@ pub async fn tick(pool: &sqlx::PgPool, now: DateTime<Utc>) -> Result<()> {
             if quiet {
                 continue;
             }
-            let a=sqlx::query("SELECT b.version,c.revision FROM cloud_ai_bindings b CROSS JOIN cloud_conversations c WHERE b.ai_id=$1 AND c.id=$2").bind(i.get::<Uuid,_>("ai_id")).bind(cid).fetch_one(&mut *tx).await?;
             let tid = Uuid::new_v4();
-            sqlx::query("INSERT INTO cloud_node_tasks(id,ai_id,conversation,contact_intent_id,binding_version,expires_at,conversation_revision,automatic,trigger) VALUES($1,$2,$3,$4,$5,$6,$7,true,$8)").bind(tid).bind(i.get::<Uuid,_>("ai_id")).bind(cid).bind(iid).bind(a.get::<i64,_>("version")).bind(expires).bind(a.get::<i64,_>("revision")).bind(json!({"type":"contact","intentId":iid,"revision":(i.get::<i64,_>("revision")+1).to_string(),"creatorId":i.get::<Uuid,_>("creator_id"),"content":i.get::<String,_>("content"),"dueAt":due,"expiresAt":i.get::<DateTime<Utc>,_>("expires_at"),"utcOffsetMinutes":i.get::<i32,_>("utc_offset_minutes"),"sealed":i.get::<Option<Value>,_>("sealed"),"audienceRevision":i.get::<Option<i64>,_>("crypto_audience_revision").map(|v|v.to_string())})).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO cloud_node_tasks(id,ai_id,conversation,contact_intent_id,binding_version,expires_at,conversation_revision,automatic,trigger) VALUES($1,$2,$3,$4,$5,$6,$7,true,$8)").bind(tid).bind(i.get::<Uuid,_>("ai_id")).bind(cid).bind(iid).bind(i.get::<i64,_>("binding_version")).bind(expires).bind(i.get::<i64,_>("conversation_revision")).bind(json!({"type":"contact","intentId":iid,"revision":(i.get::<i64,_>("revision")+1).to_string(),"creatorId":i.get::<Uuid,_>("creator_id"),"content":i.get::<String,_>("content"),"dueAt":due,"expiresAt":i.get::<DateTime<Utc>,_>("expires_at"),"utcOffsetMinutes":i.get::<i32,_>("utc_offset_minutes"),"sealed":i.get::<Option<Value>,_>("sealed"),"audienceRevision":i.get::<Option<i64>,_>("crypto_audience_revision").map(|v|v.to_string())})).execute(&mut *tx).await?;
             sqlx::query("UPDATE cloud_contact_intents SET status='claimed',task_id=$2,revision=revision+1 WHERE id=$1").bind(iid).bind(tid).execute(&mut *tx).await?;
             nodes::publish(&mut tx, tid).await?;
         } else if status == "claimed" {

@@ -33,6 +33,17 @@ pub(crate) async fn active(tx: &mut Tx<'_>, ai: Uuid) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) async fn draining(tx: &mut Tx<'_>, node: &nodes::Node) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT handover_state='draining' FROM cloud_ai_bindings WHERE ai_id=$1 AND node_id=$2 AND version=$3",
+    )
+    .bind(node.ai)
+    .bind(node.node)
+    .bind(node.version)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(AppError::unauthorized)
+}
 pub(crate) async fn changed(tx: &mut Tx<'_>, ai: Uuid) -> Result<()> {
     sqlx::query("UPDATE cloud_ai_bindings SET handover_state='draining' WHERE ai_id=$1 AND handover_state='ready'").bind(ai).execute(&mut **tx).await?;
     Ok(())
@@ -92,6 +103,9 @@ async fn control(
             .await?;
         nodes::invalidate_rows(&mut tx, rows, "node_handover").await?;
     }
+    if !cancel && r.get::<String, _>("handover_state") == "active" {
+        crate::crypto_resources::request_revoked_scopes(&mut tx, ai).await?;
+    }
     sqlx::query("UPDATE cloud_ai_bindings SET handover_state=$2 WHERE ai_id=$1")
         .bind(ai)
         .bind(if cancel { "active" } else { "draining" })
@@ -109,7 +123,7 @@ async fn ready(
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = crypto::actor(&s, &h, &mut tx).await?;
+    let a = crypto::actor(&h, &mut tx).await?;
     let n = a.node.as_ref().ok_or_else(AppError::forbidden)?;
     crypto::device(&mut tx, &a, crypto::field(&v, "deviceId")?).await?;
     if n.version.to_string() != crypto::field(&v, "expectedBindingVersion")? {

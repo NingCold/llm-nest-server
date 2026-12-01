@@ -669,6 +669,59 @@ async fn send(
     tx.commit().await?;
     Ok(Json(result))
 }
+/// Withdrawals never change storage generation. The durable message and receipt
+/// therefore identify the same cleanup target even after a restart.
+async fn clear_withdrawn_files(
+    root: &std::path::Path,
+    id: Uuid,
+    generation: Option<Uuid>,
+) -> Result<()> {
+    use std::io::ErrorKind::NotFound;
+    let dir = crate::history_migration::attachment_dir(root, id, generation);
+    // The attachment root is canonicalized on startup. Do not traverse links
+    // or Windows junctions in any generation or message directory below it.
+    let mut component = root.to_owned();
+    for part in dir.strip_prefix(root).map_err(|_| AppError::internal())? {
+        component.push(part);
+        let meta = match tokio::fs::symlink_metadata(&component).await {
+            Err(e) if e.kind() == NotFound => return Ok(()),
+            other => other?,
+        };
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+            return Err(AppError::internal());
+        }
+        if !meta.is_dir() || meta.is_symlink() {
+            return Err(AppError::internal());
+        }
+    }
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Err(e) if e.kind() == NotFound => return Ok(()),
+        other => other?,
+    };
+    let mut files = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        if !entry.file_type().await?.is_file() {
+            return Err(AppError::internal());
+        }
+        files.push(entry.path());
+    }
+    drop(entries);
+    for path in files {
+        if let Err(e) = tokio::fs::remove_file(path).await
+            && e.kind() != NotFound
+        {
+            return Err(e.into());
+        }
+    }
+    if let Err(e) = tokio::fs::remove_dir(dir).await
+        && e.kind() != NotFound
+    {
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 async fn mutate(
     s: Arc<AppState>,
     h: HeaderMap,
@@ -686,16 +739,22 @@ async fn mutate(
         .ok_or_else(AppError::not_found)?;
     let cid: Uuid = row.get("conversation");
     let pair = member(&mut tx, cid, p.id).await?;
+    if row.get::<Uuid, _>("sender") != p.id {
+        return Err(AppError::forbidden());
+    }
+    let kind = if remove { "withdraw" } else { "edit" };
+    // Finishing an already committed withdrawal is not a content mutation.
+    if remove && let Some(r) = receipt(&mut tx, p.id, &v, kind, id).await? {
+        tx.commit().await?;
+        clear_withdrawn_files(&s.attachments, id, row.get("attachment_generation")).await?;
+        return Ok(Json(r));
+    }
     writable(&mut tx, cid).await?;
     crate::history_migration::frozen(&mut tx, cid).await?;
     if !remove && s.require_encryption && v.sealed.is_none() {
         return Err(crate::crypto::required());
     }
-    if row.get::<Uuid, _>("sender") != p.id {
-        return Err(AppError::forbidden());
-    }
-    let kind = if remove { "withdraw" } else { "edit" };
-    if let Some(r) = receipt(&mut tx, p.id, &v, kind, id).await? {
+    if !remove && let Some(r) = receipt(&mut tx, p.id, &v, kind, id).await? {
         return Ok(Json(r));
     }
     if v.expected_revision.as_deref() != Some(row.get::<i64, _>("revision").to_string().as_str())
@@ -772,17 +831,7 @@ async fn mutate(
     save_receipt(&mut tx, p.id, &v, kind, id, &result).await?;
     tx.commit().await?;
     if remove {
-        let path = match row.get::<Option<Uuid>, _>("attachment_generation") {
-            Some(g) => s
-                .attachments
-                .join(".sealed")
-                .join(g.to_string())
-                .join(id.to_string()),
-            None => s.attachments.join(id.to_string()),
-        };
-        if path.exists() {
-            tokio::fs::remove_dir_all(path).await?;
-        }
+        clear_withdrawn_files(&s.attachments, id, row.get("attachment_generation")).await?;
     }
     Ok(Json(result))
 }
@@ -1401,6 +1450,34 @@ pub(crate) mod tests {
         f.close().await;
     }
     #[tokio::test]
+    async fn withdrawing_migrated_files_keeps_original_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        let backup = root.path().join(id.to_string());
+        let current = root
+            .path()
+            .join(".sealed")
+            .join(generation.to_string())
+            .join(id.to_string());
+        for dir in [&backup, &current] {
+            tokio::fs::create_dir_all(dir).await.unwrap();
+            tokio::fs::write(dir.join("0"), b"attachment")
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            clear_withdrawn_files(root.path(), id, Some(generation))
+                .await
+                .unwrap();
+            assert!(!current.exists());
+            assert_eq!(
+                tokio::fs::read(backup.join("0")).await.unwrap(),
+                b"attachment"
+            );
+        }
+    }
+    #[tokio::test]
     async fn attachments_export_and_withdraw() {
         let Some(f) = Fixture::new().await else {
             return;
@@ -1529,17 +1606,34 @@ pub(crate) mod tests {
             .await
             .is_err()
         );
-        let _ = withdraw(
-            State(f.state.clone()),
-            a.clone(),
-            Path(mid),
-            Json(
-                serde_json::from_value(json!({"requestId":Uuid::new_v4(),"expectedRevision":"2"}))
-                    .unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
+        let dir = f.state.attachments.join(mid.to_string());
+        let saved = dir.with_extension("unavailable");
+        tokio::fs::rename(&dir, &saved).await.unwrap();
+        tokio::fs::write(&dir, b"temporary storage fault")
+            .await
+            .unwrap();
+        let request = json!({"requestId":Uuid::new_v4(),"expectedRevision":"2"});
+        let retry = || {
+            withdraw(
+                State(f.state.clone()),
+                a.clone(),
+                Path(mid),
+                Json(serde_json::from_value(request.clone()).unwrap()),
+            )
+        };
+        assert_eq!(retry().await.unwrap_err().status, 500);
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT withdrawn FROM cloud_messages WHERE id=$1")
+                .bind(mid)
+                .fetch_one(&f.state.pool)
+                .await
+                .unwrap()
+        );
+        tokio::fs::remove_file(&dir).await.unwrap();
+        tokio::fs::rename(&saved, &dir).await.unwrap();
+        assert_eq!(retry().await.unwrap().0["revision"], "3");
+        assert!(!dir.exists());
+        assert_eq!(retry().await.unwrap().0["revision"], "3");
         for zipped in [false, true] {
             let invalid = export(
                 State(f.state.clone()),

@@ -57,6 +57,8 @@ keysUpload、keysQuery、keysClaim、signatures、signingKeys 的 body 为标准
 
 恢复采用 SDK 的标准历史密钥备份和 SecretsBundle。建立 backup 私钥后，SecretsBundle 含交叉签名私钥及 backup 私钥；用 SDK 的 Matrix 附件加密封装一次，将密文字节存 recovery，将完整解密信息保存为用户下载的恢复文件。恢复文件还记录服务器、账号、恢复版本；文件含秘密，不能当普通聊天导出。每次历史更新上传 SDK 加密的历史钥，不改恢复文件。轮换恢复材料时生成新版本并要求保存新文件。新设备恢复后产生新设备身份、导入 SecretsBundle 和入站历史钥，不复制旧 Olm 活动会话。
 
+同一备份版本、房间和 Megolm 会话只保留一份入站钥。为保证换机后仍可读原有历史，本服务首先保留可解密起点（`first_message_index`）更早的一份；起点相同时，优先 `is_verified: true`，再取 `forwarded_count` 更少的，质量相同保留原密文。这与 [Matrix 标准备份排序](https://spec.matrix.org/latest/client-server-api/#server-side-key-backups)将已验证放在首位不同。无完整质量元数据的旧备份仍可读取；只有从索引 0 开始且不降低已知验证状态的完整记录才能替换它。未改变内容的上传不推进 `etag`。
+
 可信设备授权也可通过经指纹确认的 Olm to-device 密文传送 SecretsBundle/历史钥；禁止明文的秘密请求。AI 首次节点身份及管理员设备相互核对后才能分享恢复资料。恢复设备查询历史发送者公钥后，由恢复的 user-signing 签名链重新认可原有联系人；查询不等于信任，陌生或替换的主密钥仍须重新核验。恢复或解锁失败必须显示原因，不尝试登录密码或明文回退。客户端使用独立本机解锁口令保护 SDK IndexedDB；节点私有目录保管 SDK 数据库和本机解锁材料。
 
 `/crypto/sync` 另接受可选 `deviceListsVersion`，返回 opaque 字符串 `llmn_device_lists_version`。版本匹配时 `device_lists.changed` 为空，其他同步内容照常返回；缺失或不匹配时仍列出全部 active 账号，保持旧客户端行为，不改变账号停用后的公钥查询语义。`after` 和 `next_batch` 仍只表示 to-device 游标。
@@ -126,7 +128,7 @@ Windows 原生端通过当前用户 DPAPI 保护保存的口令，解锁时经�
 
 旧消息的加密签名属于实际迁移者。消息和约定另带 `historyMigration:{id,actorId,sourceDigest}`；签名内层用 `kind:"historyMessage"` 或 `"historyContactIntent"`，`senderId` 仍为历史作者，`historyMigration` 与外层一致。封装的 `sender` 为迁移者，消息事件 ID 为 `$<原ID>.<原修订>.migration.<迁移ID>`。约定正文的内层修订和事件 ID 修订固定为 `1`，提交时仍核对原约定的状态修订。客户端与节点验证迁移者双签并显示历史迁移标记，不能声称原作者曾对旧消息做过端到端签认。
 
-云端入口为 `/crypto/history-migrations`：`POST /preview` 读取范围与摘要，`POST /` 在备份、恢复材料确认和预览匹配后冻结窗口；`GET /{id}` 查看状态，`GET /{id}/items` 分页读取待转换原文，`PUT /{id}/items/{kind}/{itemId}` 提交已持久保存的原命令与密文。清单保留原 audienceRevision 供验读重建旧记录。每项校验来源摘要及修订，云端只替换存储形式，不使原引用和记忆失效。未知结果保持原 requestId 和密文重试。旧设备撤销后，可显式读取 `GET /crypto/history-migration-receipts/{requestId}`，以当前真人会话和当前窗口权限核对自己的指纹回执；与已保存 operation/body 的 SHA-256 一致才解除待确认，无回执仍是未知。
+云端入口为 `/crypto/history-migrations`：`POST /preview` 读取范围与摘要，`POST /` 在备份、恢复材料确认和预览匹配后冻结窗口；`GET /{id}` 查看状态，`GET /{id}/items` 分页读取待转换原文，`PUT /{id}/items/{kind}/{itemId}` 提交已持久保存的原命令与密文。清单保留原 audienceRevision 供验读重建旧记录。预览和开始前的附件读取使用一致的只读快照，不占用全站写锁。正式冻结前再次核对设备、成员权限、窗口版本、待处理工作以及消息和约定的增删改；来源有变则返回冲突，需重新预览。每项转换仍校验来源摘要及修订，云端只替换存储形式，不使原引用和记忆失效。未知结果保持原 requestId 和密文重试。旧设备撤销后，可显式读取 `GET /crypto/history-migration-receipts/{requestId}`，以当前真人会话和当前窗口权限核对自己的指纹回执；与已保存 operation/body 的 SHA-256 一致才解除待确认，无回执仍是未知。
 
 例外仅限旧客户端已冻结、没有设备签名的 begin/finish。用户主动核对时在回执查询加 `?legacyConversationId=<窗口>`。若没有回执且有 `unsignedControlFence:"device-proof-v1"`，说明数据库已禁止旧处理进程提交这两类无签名写入；客户端保留原正文于本机归档，重新预览确认或重新验读后才签发新请求。任何其他缺失回执、权限错误或指纹不符均保留待确认状态。
 

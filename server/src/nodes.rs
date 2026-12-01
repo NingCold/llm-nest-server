@@ -415,7 +415,23 @@ pub(crate) async fn enqueue(tx: &mut Tx<'_>, cid: Uuid, mid: Uuid, sender: Uuid)
         && m.get::<Option<Uuid>, _>("reply_to").is_none()
         && m.get::<Option<Value>, _>("context_reference").is_none();
     if c.get::<String, _>("kind") == "direct" && ordinary {
-        let prior=sqlx::query("SELECT t.* FROM cloud_node_tasks t JOIN cloud_messages m ON m.id=t.input_id WHERE t.conversation=$1 AND t.state='queued' AND NOT t.automatic AND cardinality(t.input_ids)<20 AND t.not_before>now() AND m.reply_to IS NULL AND m.mentions='{}' AND m.context_reference IS NULL ORDER BY t.queue_position DESC LIMIT 1").bind(cid).fetch_optional(&mut **tx).await?;
+        // A reply (or another intervening task) is a turn boundary, even while
+        // an older batch still has time left in its merge window.
+        let prior = sqlx::query(
+            "SELECT t.id FROM cloud_node_tasks t JOIN cloud_messages m ON m.id=t.input_id
+             WHERE t.conversation=$1 AND t.state='queued' AND NOT t.automatic
+               AND cardinality(t.input_ids)<20 AND t.not_before>now()
+               AND m.reply_to IS NULL AND m.mentions='{}' AND m.context_reference IS NULL
+               AND m.id=(SELECT id FROM cloud_messages WHERE conversation=$1
+                         AND position<(SELECT position FROM cloud_messages WHERE id=$2)
+                         ORDER BY position DESC LIMIT 1)
+               AND NOT EXISTS(SELECT 1 FROM cloud_node_tasks newer WHERE newer.conversation=$1
+                              AND newer.state IN ('queued','running') AND newer.queue_position>t.queue_position)",
+        )
+        .bind(cid)
+        .bind(mid)
+        .fetch_optional(&mut **tx)
+        .await?;
         if let Some(prior) = prior {
             let tid: Uuid = prior.get("id");
             let ms = p.get::<Value, _>("policy")["directMergeMs"]
@@ -452,7 +468,7 @@ pub(crate) async fn enqueue(tx: &mut Tx<'_>, cid: Uuid, mid: Uuid, sender: Uuid)
         if p.get::<Vec<Uuid>, _>("paused_ai").contains(&ai) {
             continue;
         }
-        let binding:Option<i64>=sqlx::query_scalar("SELECT b.version FROM cloud_ai_bindings b JOIN accounts a ON a.id=b.ai_id JOIN cloud_members m ON m.account_id=a.id AND m.conversation=$2 WHERE a.id=$1 AND a.kind='ai' AND a.status='active' AND b.handover_state='active'").bind(ai).bind(cid).fetch_optional(&mut **tx).await?;
+        let binding:Option<i64>=sqlx::query_scalar("SELECT b.version FROM cloud_ai_bindings b JOIN accounts a ON a.id=b.ai_id JOIN cloud_members m ON m.account_id=a.id AND m.conversation=$2 WHERE a.id=$1 AND a.kind='ai' AND a.status='active' AND b.handover_state='active' AND b.node_id IS NOT NULL").bind(ai).bind(cid).fetch_optional(&mut **tx).await?;
         if let Some(version) = binding {
             let tid = Uuid::new_v4();
             sqlx::query("INSERT INTO cloud_node_tasks(id,ai_id,conversation,input_id,input_revision,binding_version,expires_at,conversation_revision) VALUES($1,$2,$3,$4,1,$5,now()+interval '5 minutes',$6)").bind(tid).bind(ai).bind(cid).bind(mid).bind(version).bind(c.get::<i64,_>("revision")).execute(&mut **tx).await?;
@@ -1057,6 +1073,14 @@ pub async fn recover(pool: &sqlx::PgPool) -> Result<()> {
     sqlx::query("UPDATE cloud_ai_bindings SET connection_id=NULL")
         .execute(&mut *tx)
         .await?;
+    // Earlier releases queued tasks for accounts that had no node to claim them.
+    let unbound = sqlx::query(
+        "SELECT t.* FROM cloud_node_tasks t JOIN cloud_ai_bindings b ON b.ai_id=t.ai_id
+         WHERE t.state='queued' AND b.node_id IS NULL",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    invalidate_rows(&mut tx, unbound, "node_unbound").await?;
     let rows=sqlx::query("UPDATE cloud_node_tasks SET state='uncertain',revision=revision+1,error_code='server_restarted',finished_at=now() WHERE state='running' RETURNING *").fetch_all(&mut *tx).await?;
     for r in rows {
         finish_message(

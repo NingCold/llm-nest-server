@@ -190,7 +190,7 @@ async fn participants(
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = crypto::actor(&s, &h, &mut tx).await?;
+    let a = crypto::actor(&h, &mut tx).await?;
     permission(&mut tx, &a, &q).await?;
     Ok(Json(audience(&mut tx, &q).await?))
 }
@@ -200,7 +200,7 @@ async fn list(
     Query(q): Query<Scope>,
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
-    let a = crypto::actor(&s, &h, &mut tx).await?;
+    let a = crypto::actor(&h, &mut tx).await?;
     permission(&mut tx, &a, &q).await?;
     let rows=sqlx::query("SELECT * FROM cloud_crypto_resources WHERE ai_id=$1 AND scope=$2 ORDER BY updated_at,item_id").bind(q.ai_id).bind(key(&q)).fetch_all(&mut *tx).await?;
     let mut items = vec![];
@@ -250,7 +250,7 @@ async fn save(
     );
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = crypto::actor(&s, &h, &mut tx).await?;
+    let a = crypto::actor(&h, &mut tx).await?;
     crypto::device(&mut tx, &a, &v.device_id).await?;
     permission(&mut tx, &a, &scope).await?;
     if let Some(r) =
@@ -398,7 +398,7 @@ async fn applied(
     }
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = crypto::actor(&s, &h, &mut tx).await?;
+    let a = crypto::actor(&h, &mut tx).await?;
     let n = a.node.as_ref().ok_or_else(AppError::forbidden)?;
     crypto::device(&mut tx, &a, &v.device_id).await?;
     let r = sqlx::query("SELECT * FROM cloud_crypto_resources WHERE item_id=$1")
@@ -426,6 +426,54 @@ pub(crate) async fn ready(tx: &mut Tx<'_>, ai: Uuid, cid: Uuid) -> Result<()> {
     }
     Ok(())
 }
+/// A former member cannot list or acknowledge individual resources. Reissue its
+/// window-wide cleanup at the start of this handover, beyond any old binding's cursor.
+pub(crate) async fn request_revoked_scopes(tx: &mut Tx<'_>, ai: Uuid) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO cloud_source_changes(ai_id,conversation,reason)
+         SELECT DISTINCT r.ai_id,r.conversation,'permission_revoked'
+         FROM cloud_crypto_resources r JOIN cloud_ai_bindings b ON b.ai_id=r.ai_id
+         WHERE r.ai_id=$1 AND r.conversation IS NOT NULL AND r.tombstone IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM cloud_members m WHERE m.conversation=r.conversation AND m.account_id=r.ai_id)
+           AND NOT EXISTS (SELECT 1 FROM cloud_crypto_applied a WHERE a.ai_id=r.ai_id AND a.scope=r.scope AND a.item_id=r.item_id
+                           AND a.revision=r.revision AND a.node_id=b.node_id AND a.binding_version=b.version AND a.status='applied')",
+    )
+    .bind(ai)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn confirm_revoked_scopes(
+    tx: &mut Tx<'_>,
+    n: &nodes::Node,
+    after: i64,
+) -> Result<()> {
+    sqlx::query(
+        "WITH revoked AS (
+             SELECT conversation FROM cloud_source_changes
+             WHERE ai_id=$1 AND reason='permission_revoked' GROUP BY conversation HAVING max(id)<=$4
+         )
+         INSERT INTO cloud_crypto_applied(ai_id,scope,item_id,revision,node_id,binding_version,status)
+         SELECT r.ai_id,r.scope,r.item_id,r.revision,$2,$3,'applied'
+         FROM revoked JOIN cloud_crypto_resources r USING(conversation)
+         WHERE r.ai_id=$1 AND r.tombstone IS NOT NULL AND r.sealed IS NULL
+           AND EXISTS (SELECT 1 FROM cloud_source_changes WHERE ai_id=$1 AND id=$4)
+           AND NOT EXISTS (SELECT 1 FROM cloud_members m WHERE m.conversation=r.conversation AND m.account_id=r.ai_id)
+         ON CONFLICT(ai_id,scope,item_id) DO UPDATE SET revision=excluded.revision,node_id=excluded.node_id,
+             binding_version=excluded.binding_version,status='applied',error_code=NULL,updated_at=now()
+         WHERE (cloud_crypto_applied.revision,cloud_crypto_applied.node_id,cloud_crypto_applied.binding_version,cloud_crypto_applied.status)
+            <> (excluded.revision,excluded.node_id,excluded.binding_version,excluded.status)",
+    )
+    .bind(n.ai)
+    .bind(n.node)
+    .bind(n.version)
+    .bind(after)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn revoke_access(tx: &mut Tx<'_>, cid: Uuid, removed: &[Uuid]) -> Result<()> {
     let rows=sqlx::query("UPDATE cloud_crypto_resources SET sealed=NULL,tombstone='stale',revision=revision+1,material_revision=$3,updated_at=now() WHERE conversation=$1 AND ai_id=ANY($2) AND tombstone IS NULL RETURNING ai_id").bind(cid).bind(removed).bind(Uuid::new_v4()).fetch_all(&mut **tx).await?;
     let mut accounts = rows

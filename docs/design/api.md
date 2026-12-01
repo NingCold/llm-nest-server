@@ -219,6 +219,10 @@ delta 是完整累计正文检查点，最多 256 KiB，每 500ms 至多一次�
 | POST `/node/summaries/start` | 持久确认独立摘要调用，保存来源、配置版本及节点材料版本，返回 id/confirmationId |
 | POST `/node/summaries/{id}/finish` | 提交 ready/failed/interrupted/stale、用量和错误码，不发送摘要正文 |
 
+节点必须在同一事务内清理失效资料、保存来源游标，再用该游标请求下一页。节点移交时，云端会为已退群且尚未确认清理的窗口再次发送 `permission_revoked`。节点提交已处理游标后，云端才确认这些窗口的墓碑；`hasMore: true` 时继续读取，最后一次确认可以返回空页。退群节点不能列举该群资料，也不能逐条提交应用状态。
+
+交接中或已经就绪的节点不再取得新的摘要开始确认。对仍在运行的摘要，原请求可取回同一回执，已确认的调用仍可提交终态。
+
 当前 v4 协议沿用 NodeMessage 的稳定 position、TaskMaterials 的可空 reference，以及 StartRequest 必需的 derivedSources 与 materialScopes。sources 保持近期原文快照；derivedSources 只列实际读到的记忆、摘要和引用的原文依赖，materialScopes 是实际窗口的节点版本。云端只接受本窗口或当前有效引用的来源群，开始、流式提交与最终结果都复核冻结来源和版本。来源游标用于同步，不因其他窗口发生变化而否定当前运行。
 
 角色/模型参数的在线编辑与管理员名单使用上文云端管理接口；模型 Key 只在节点本地配置。详细行为见[意识系统](https://github.com/NingCold/llm-nest-agent/blob/main/docs/design/consciousness.md)。

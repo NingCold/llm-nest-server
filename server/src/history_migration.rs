@@ -97,8 +97,8 @@ async fn authority(tx: &mut Tx<'_>, cid: Uuid, actor: Uuid) -> Result<i64> {
     }
     Ok(r.get("revision"))
 }
-async fn actor(s: &AppState, h: &HeaderMap, tx: &mut Tx<'_>, v: &Value) -> Result<crypto::Actor> {
-    let p = auth::authenticate(s, h).await?;
+async fn actor(h: &HeaderMap, tx: &mut Tx<'_>, v: &Value) -> Result<crypto::Actor> {
+    let p = auth::authenticate_on(&mut **tx, h).await?;
     let a = crypto::Actor {
         id: p.id,
         node: None,
@@ -127,6 +127,17 @@ pub(crate) async fn frozen(tx: &mut Tx<'_>, cid: Uuid) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn attachment_dir(
+    root: &std::path::Path,
+    mid: Uuid,
+    generation: Option<Uuid>,
+) -> PathBuf {
+    match generation {
+        Some(g) => root.join(".sealed").join(g.to_string()),
+        None => root.to_owned(),
+    }
+    .join(mid.to_string())
+}
 pub(crate) async fn attachment_path(
     tx: &mut Tx<'_>,
     root: &std::path::Path,
@@ -138,12 +149,7 @@ pub(crate) async fn attachment_path(
             .bind(mid)
             .fetch_one(&mut **tx)
             .await?;
-    Ok(match generation {
-        Some(g) => root.join(".sealed").join(g.to_string()),
-        None => root.to_path_buf(),
-    }
-    .join(mid.to_string())
-    .join(index.to_string()))
+    Ok(attachment_dir(root, mid, generation).join(index.to_string()))
 }
 pub(crate) async fn node_capability(
     tx: &mut Tx<'_>,
@@ -177,7 +183,16 @@ async fn source_digest(
         let index = part["index"]
             .as_u64()
             .ok_or_else(|| AppError::bad("附件索引无效"))? as usize;
-        let bytes = tokio::fs::read(attachment_path(tx, &s.attachments, id, index).await?).await?;
+        let path = attachment_path(tx, &s.attachments, id, index).await?;
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AppError::conflict(
+                    "来源附件已变化或缺失，请重新预览并核对附件存储",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
         hashes.push(format!("{:x}", Sha256::digest(bytes)));
     }
     Ok(digest(&json!([record, hashes])))
@@ -186,14 +201,23 @@ struct Item {
     kind: &'static str,
     id: Uuid,
     revision: i64,
+    row_version: String,
     digest: String,
     converted: bool,
-    record: Value,
+    attachments: usize,
+    audience: Option<String>,
+}
+async fn read_snapshot(pool: &sqlx::PgPool) -> Result<Tx<'static>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 async fn snapshot(s: &AppState, tx: &mut Tx<'_>, cid: Uuid) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     for row in
-        sqlx::query("SELECT * FROM cloud_messages WHERE conversation=$1 ORDER BY position,id")
+        sqlx::query("SELECT *,xmin::text AS row_version FROM cloud_messages WHERE conversation=$1 ORDER BY position,id")
             .bind(cid)
             .fetch_all(&mut **tx)
             .await?
@@ -205,14 +229,16 @@ async fn snapshot(s: &AppState, tx: &mut Tx<'_>, cid: Uuid) -> Result<Vec<Item>>
             kind: "message",
             id,
             revision: row.get("revision"),
+            row_version: row.get("row_version"),
             digest: source,
             converted: row.get::<Option<Value>, _>("sealed").is_some()
                 || row.get::<bool, _>("withdrawn"),
-            record,
+            attachments: record["attachments"].as_array().map_or(0, Vec::len),
+            audience: record["audienceRevision"].as_str().map(str::to_owned),
         });
     }
     for row in sqlx::query(
-        "SELECT * FROM cloud_contact_intents WHERE conversation=$1 ORDER BY created_at,id",
+        "SELECT *,xmin::text AS row_version FROM cloud_contact_intents WHERE conversation=$1 ORDER BY created_at,id",
     )
     .bind(cid)
     .fetch_all(&mut **tx)
@@ -223,12 +249,38 @@ async fn snapshot(s: &AppState, tx: &mut Tx<'_>, cid: Uuid) -> Result<Vec<Item>>
             kind: "contactIntent",
             id: row.get("id"),
             revision: row.get("revision"),
+            row_version: row.get("row_version"),
             digest: digest(&record),
             converted: row.get::<Option<Value>, _>("sealed").is_some(),
-            record,
+            attachments: 0,
+            audience: record["audienceRevision"].as_str().map(str::to_owned),
         });
     }
     Ok(items)
+}
+/// Published attachment bytes are immutable within a message's storage
+/// generation. Check every observed row (including generation changes) and
+/// additions/removals without doing filesystem I/O under the writer lock.
+async fn check_snapshot(tx: &mut Tx<'_>, cid: Uuid, list: &[Item]) -> Result<()> {
+    let observed: std::collections::HashMap<_, _> = list
+        .iter()
+        .map(|i| ((i.kind, i.id), i.row_version.as_str()))
+        .collect();
+    let rows = sqlx::query(
+        "SELECT 'message' AS kind,id,xmin::text AS stamp FROM cloud_messages WHERE conversation=$1
+         UNION ALL SELECT 'contactIntent',id,xmin::text FROM cloud_contact_intents WHERE conversation=$1"
+    ).bind(cid).fetch_all(&mut **tx).await?;
+    if rows.len() != observed.len()
+        || rows.iter().any(|r| {
+            observed
+                .get(&(r.get::<&str, _>("kind"), r.get::<Uuid, _>("id")))
+                .copied()
+                != Some(r.get::<&str, _>("stamp"))
+        })
+    {
+        return Err(AppError::conflict("预览内容已改变"));
+    }
+    Ok(())
 }
 fn manifest_digest(cid: Uuid, revision: i64, items: &[Item]) -> String {
     digest(&json!([
@@ -309,71 +361,102 @@ async fn preview(
     h: HeaderMap,
     Json(v): Json<Value>,
 ) -> Result<Json<Value>> {
-    let p = auth::authenticate(&s, &h).await?;
     let cid = uid(&v, "conversationId")?;
-    let mut tx = s.pool.begin().await?;
-    nodes::lock(&mut tx).await?;
+    let mut tx = read_snapshot(&s.pool).await?;
+    let p = auth::authenticate_on(&mut *tx, &h).await?;
     let revision = authority(&mut tx, cid, p.id).await?;
     let list = snapshot(&s, &mut tx, cid).await?;
     let blockers = blockers(&mut tx, cid).await?;
     let active = active_current(&mut tx, cid).await?;
     let can_begin = !has_blockers(&blockers) && active.is_none();
     Ok(Json(
-        json!({"conversationId":cid,"conversationRevision":revision.to_string(),"sourceDigest":manifest_digest(cid,revision,&list),"messageCount":list.iter().filter(|i|i.kind=="message").count(),"contactIntentCount":list.iter().filter(|i|i.kind=="contactIntent").count(),"attachmentCount":list.iter().map(|i|i.record["attachments"].as_array().map_or(0,Vec::len)).sum::<usize>(),"backupRequired":true,"blockers":blockers,"canBegin":can_begin,"activeMigrationId":active}),
+        json!({"conversationId":cid,"conversationRevision":revision.to_string(),"sourceDigest":manifest_digest(cid,revision,&list),"messageCount":list.iter().filter(|i|i.kind=="message").count(),"contactIntentCount":list.iter().filter(|i|i.kind=="contactIntent").count(),"attachmentCount":list.iter().map(|i|i.attachments).sum::<usize>(),"backupRequired":true,"blockers":blockers,"canBegin":can_begin,"activeMigrationId":active}),
     ))
+}
+enum BeginStatus {
+    Recorded(Value),
+    New { actor: Uuid, revision: i64 },
+}
+async fn check_begin(tx: &mut Tx<'_>, h: &HeaderMap, v: &Value, cid: Uuid) -> Result<BeginStatus> {
+    let a = actor(h, tx, v).await?;
+    let rev = authority(tx, cid, a.id).await?;
+    if let Some(id) = receipt(tx, a.id, v, "begin").await? {
+        let r = migration(tx, id, a.id).await?;
+        return Ok(BeginStatus::Recorded(status_value(tx, &r).await?));
+    }
+    crypto::device_command(tx, &a, "history.begin", v).await?;
+    if field(v, "expectedConversationRevision")? != rev.to_string()
+        || v["localPendingResolved"] != true
+    {
+        return Err(AppError::conflict("请先解决待同步记录并重新预览"));
+    }
+    if active_current(tx, cid).await?.is_some() {
+        let mut e = AppError::conflict("已有进行中的转换，请先读取状态并恢复原意图");
+        e.code = "history_migration_active";
+        return Err(e);
+    }
+    if has_blockers(&blockers(tx, cid).await?) {
+        return Err(AppError::conflict("未完成任务、摘要、片段或约定须先解决"));
+    }
+    Ok(BeginStatus::New {
+        actor: a.id,
+        revision: rev,
+    })
 }
 async fn begin(
     State(s): State<Arc<AppState>>,
     h: HeaderMap,
     Json(v): Json<Value>,
 ) -> Result<Json<Value>> {
-    let mut tx = s.pool.begin().await?;
-    nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx, &v).await?;
     let cid = uid(&v, "conversationId")?;
-    let rev = authority(&mut tx, cid, a.id).await?;
-    if let Some(id) = receipt(&mut tx, a.id, &v, "begin").await? {
-        let r = migration(&mut tx, id, a.id).await?;
-        return Ok(Json(status_value(&mut tx, &r).await?));
-    }
-    crypto::device_command(&mut tx, &a, "history.begin", &v).await?;
-    sqlx::query("SELECT set_config('llmn.history_control',$1,true)")
-        .bind(format!("begin:{cid}"))
-        .execute(&mut *tx)
-        .await?;
-    if field(&v, "expectedConversationRevision")? != rev.to_string()
-        || v["localPendingResolved"] != true
-    {
-        return Err(AppError::conflict("请先解决待同步记录并重新预览"));
-    }
-    if active_current(&mut tx, cid).await?.is_some() {
-        let mut e = AppError::conflict("已有进行中的转换，请先读取状态并恢复原意图");
-        e.code = "history_migration_active";
-        return Err(e);
-    }
-    if has_blockers(&blockers(&mut tx, cid).await?) {
-        return Err(AppError::conflict("未完成任务、摘要、片段或约定须先解决"));
-    }
-    let list = snapshot(&s, &mut tx, cid).await?;
+    let mut read = read_snapshot(&s.pool).await?;
+    let rev = match check_begin(&mut read, &h, &v, cid).await? {
+        BeginStatus::Recorded(value) => return Ok(Json(value)),
+        BeginStatus::New { revision, .. } => revision,
+    };
+    let list = snapshot(&s, &mut read, cid).await?;
+    read.commit().await?;
     let source = manifest_digest(cid, rev, &list);
     if field(&v, "sourceDigest")? != source {
         return Err(AppError::conflict("预览内容已改变"));
     }
     let backup = hash(&v, "backupDigest")?;
     let recovery = hash(&v, "recoveryDigest")?;
+    let entries: Vec<_> = list
+        .iter()
+        .enumerate()
+        .map(|(seq, i)| {
+            json!({
+                "seq":seq, "kind":i.kind, "id":i.id, "revision":i.revision, "digest":i.digest,
+                "audience":i.audience, "converted":i.converted
+            })
+        })
+        .collect();
+    let mut tx = s.pool.begin().await?;
+    nodes::lock(&mut tx).await?;
+    let actor = match check_begin(&mut tx, &h, &v, cid).await? {
+        BeginStatus::Recorded(value) => return Ok(Json(value)),
+        BeginStatus::New { actor, .. } => actor,
+    };
+    check_snapshot(&mut tx, cid, &list).await?;
+    sqlx::query("SELECT set_config('llmn.history_control',$1,true)")
+        .bind(format!("begin:{cid}"))
+        .execute(&mut *tx)
+        .await?;
     let id = Uuid::new_v4();
     sqlx::query("UPDATE cloud_history_migrations SET state='conflicted' WHERE conversation=$1 AND state='active'").bind(cid).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO cloud_history_migrations(id,conversation,actor_id,conversation_revision,source_digest,backup_digest,recovery_digest) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(id).bind(cid).bind(a.id).bind(rev).bind(source).bind(backup).bind(recovery).execute(&mut *tx).await?;
-    for item in list {
-        sqlx::query("INSERT INTO cloud_history_items(migration_id,kind,item_id,source_revision,source_digest,original_audience_revision,converted) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(id).bind(item.kind).bind(item.id).bind(item.revision).bind(item.digest).bind(item.record["audienceRevision"].as_str()).bind(item.converted).execute(&mut *tx).await?;
-    }
+    sqlx::query("INSERT INTO cloud_history_migrations(id,conversation,actor_id,conversation_revision,source_digest,backup_digest,recovery_digest) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(id).bind(cid).bind(actor).bind(rev).bind(source).bind(backup).bind(recovery).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO cloud_history_items(migration_id,kind,item_id,source_revision,source_digest,original_audience_revision,converted)
+        SELECT $1,kind,id,revision,digest,audience,converted FROM jsonb_to_recordset($2)
+        AS i(seq bigint,kind text,id uuid,revision bigint,digest text,audience text,converted boolean) ORDER BY seq")
+        .bind(id).bind(Value::Array(entries)).execute(&mut *tx).await?;
     sqlx::query("UPDATE cloud_conversations SET history_migration=$2 WHERE id=$1")
         .bind(cid)
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    save_receipt(&mut tx, a.id, &v, "begin", id).await?;
-    let r = migration(&mut tx, id, a.id).await?;
+    save_receipt(&mut tx, actor, &v, "begin", id).await?;
+    let r = migration(&mut tx, id, actor).await?;
     let result = status_value(&mut tx, &r).await?;
     tx.commit().await?;
     Ok(Json(result))
@@ -477,7 +560,7 @@ async fn convert(
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx, &v).await?;
+    let a = actor(&h, &mut tx, &v).await?;
     let r = migration(&mut tx, id, a.id).await?;
     let cid: Uuid = r.get("conversation");
     let operation = format!("{id}:{kind}:{item}");
@@ -579,7 +662,7 @@ async fn finish(
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx, &v).await?;
+    let a = actor(&h, &mut tx, &v).await?;
     let r = migration(&mut tx, id, a.id).await?;
     let operation = format!("finish:{id}");
     if receipt(&mut tx, a.id, &v, &operation).await?.is_some() {

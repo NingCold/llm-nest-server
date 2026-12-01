@@ -480,6 +480,14 @@ async fn changes(
     }
     let mut tx = s.pool.begin().await?;
     let n = nodes::authenticate(&mut tx, &h).await?;
+    let mut draining = crate::handover::draining(&mut tx, &n).await?;
+    if draining && after > 0 {
+        nodes::lock(&mut tx).await?;
+        draining = crate::handover::draining(&mut tx, &n).await?;
+        if draining {
+            crate::crypto_resources::confirm_revoked_scopes(&mut tx, &n, after).await?;
+        }
+    }
     let mut rows = sqlx::query(
         "SELECT * FROM cloud_source_changes WHERE ai_id=$1 AND id>$2 ORDER BY id LIMIT 201",
     )
@@ -489,7 +497,15 @@ async fn changes(
     .await?;
     let more = rows.len() > 200;
     rows.truncate(200);
+    // Ask for the persisted cursor even on the last revocation page. Delivery
+    // alone does not mean the node committed its local cleanup.
+    let more = more
+        || draining
+            && rows
+                .iter()
+                .any(|r| r.get::<String, _>("reason") == "permission_revoked");
     let cursor = rows.last().map(|r| r.get::<i64, _>("id")).unwrap_or(after);
+    tx.commit().await?;
     Ok(Json(
         json!({"cursor":cursor.to_string(),"hasMore":more,"changes":rows.iter().map(|r|json!({"id":r.get::<i64,_>("id").to_string(),"conversationId":r.get::<Uuid,_>("conversation"),"messageId":r.get::<Option<Uuid>,_>("message_id"),"reason":r.get::<String,_>("reason")})).collect::<Vec<_>>()}),
     ))
@@ -890,6 +906,7 @@ async fn summary_start(
             json!({"id":row.get::<Uuid,_>("id"),"confirmationId":row.get::<Uuid,_>("confirmation_id")}),
         ));
     }
+    crate::handover::active(&mut tx, n.ai).await?;
     let id = Uuid::new_v4();
     let confirmation = Uuid::new_v4();
     sqlx::query("INSERT INTO cloud_summary_calls(id,ai_id,request_id,fingerprint,binding_version,conversation,conversation_revision,sources,settings_revision,material_scope,confirmation_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)").bind(id).bind(n.ai).bind(rid).bind(fp).bind(n.version).bind(cid).bind(rev).bind(json!(v.sources)).bind(v.settings_revision).bind(json!(v.material_scope)).bind(confirmation).execute(&mut *tx).await?;

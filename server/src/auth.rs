@@ -185,6 +185,12 @@ fn account(r: sqlx::postgres::PgRow) -> Account {
     }
 }
 pub async fn authenticate(s: &AppState, h: &HeaderMap) -> Result<Principal> {
+    authenticate_on(&s.pool, h).await
+}
+pub(crate) async fn authenticate_on<'c>(
+    db: impl sqlx::Executor<'c, Database = sqlx::Postgres>,
+    h: &HeaderMap,
+) -> Result<Principal> {
     let t = h
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
@@ -193,7 +199,7 @@ pub async fn authenticate(s: &AppState, h: &HeaderMap) -> Result<Principal> {
                 .find_map(|p| p.trim().strip_prefix("nest_session="))
         })
         .ok_or_else(AppError::unauthorized)?;
-    let r=sqlx::query("SELECT id,account_id FROM sessions WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now()").bind(hash(t)).fetch_optional(&s.pool).await?.ok_or_else(AppError::unauthorized)?;
+    let r=sqlx::query("SELECT id,account_id FROM sessions WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>statement_timestamp()").bind(hash(t)).fetch_optional(db).await?.ok_or_else(AppError::unauthorized)?;
     Ok(Principal {
         id: r.get("account_id"),
         session_id: r.get("id"),

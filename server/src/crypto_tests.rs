@@ -161,6 +161,56 @@ async fn directory_revision(f: &Fixture) -> i64 {
 }
 
 #[tokio::test]
+async fn human_crypto_sync_and_chat_share_the_last_pool_connection() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let api = Api::new(&f).await;
+    let (a, h) = &f.users[0];
+    let device = registered(&api, h, *a).await;
+    let cid = conversation(&f, *a, f.users[1].0).await;
+    let mut reserved = Vec::new();
+    for _ in 1..f.state.pool.options().get_max_connections() {
+        reserved.push(f.state.pool.acquire().await.unwrap());
+    }
+    let sync_path = format!("/crypto/sync?deviceId={device}");
+    let send_path = format!("/chat/conversations/{cid}/messages");
+    let (one, two, message) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(
+            api.ok(h, Method::GET, &sync_path, Value::Null),
+            api.ok(h, Method::GET, &sync_path, Value::Null),
+            api.ok(
+                h,
+                Method::POST,
+                &send_path,
+                json!({"requestId":Uuid::new_v4(),"text":"still online"})
+            )
+        )
+    })
+    .await
+    .expect("sync must authenticate on its transaction, without blocking chat");
+    assert_eq!(one["llmn_authorized"], true);
+    assert_eq!(two["llmn_authorized"], true);
+    assert_eq!(message["text"], "still online");
+    drop(reserved);
+
+    // Waiting for an advisory lock must not freeze session expiry at BEGIN.
+    let mut tx = f.state.pool.begin().await.unwrap();
+    sqlx::query("UPDATE sessions SET expires_at=statement_timestamp() WHERE account_id=$1")
+        .bind(a)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth::authenticate_on(&mut *tx, h).await,
+        Err(e) if e.status == axum::http::StatusCode::UNAUTHORIZED
+    ));
+    tx.rollback().await.unwrap();
+    drop(api);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn crypto_directory_sync_preserves_old_clients_and_retries_unconfirmed_changes() {
     let Some(f) = Fixture::new().await else {
         return;
@@ -729,6 +779,102 @@ async fn sealed_private_messages_never_write_plaintext_or_fallback() {
     drop(api);
     f.close().await;
 }
+#[tokio::test]
+async fn multi_device_backup_keeps_recoverable_history_in_either_order() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let api = Api::new(&f).await;
+    let (account, headers) = &f.users[0];
+    let first = registered(&api, headers, *account).await;
+    let second = registered(&api, headers, *account).await;
+    let version = Uuid::new_v4();
+    api.ok(
+        headers,
+        Method::PUT,
+        "/crypto/backup",
+        api.command(
+            *account,
+            "backup",
+            json!({
+                "deviceId":first, "version":version, "expectedVersion":null,
+                "algorithm":"m.megolm_backup.v1.curve25519-aes-sha2",
+                "auth_data":{"public_key":STANDARD_NO_PAD.encode([1u8;32])}
+            }),
+        ),
+    )
+    .await;
+    let key = |index, verified, forwards, cipher: &str| {
+        json!({
+            "first_message_index":index, "is_verified":verified, "forwarded_count":forwards,
+            "session_data":{"ciphertext":cipher,"ephemeral":"ephemeral","mac":"mac"}
+        })
+    };
+    let full = key(0, false, 2, "from-first-message");
+    // Even a verified, less-forwarded later key cannot recover the start of this session.
+    let partial = key(12, true, 0, "later-messages-only");
+    let verified = key(0, true, 3, "verified");
+    let direct = key(0, false, 0, "better-chain");
+    let legacy = json!({"session_data":{"ciphertext":"legacy-history"}});
+    let upload = |device: &str, sessions| {
+        let body = json!({"version":version,"rooms":{"!room:llmn":{"sessions":sessions}}});
+        json!({"deviceId":device,"requestId":Uuid::new_v4(),"kind":"keysBackup",
+            "proof":api.sig(device,*account,"keysBackup",&body),"body":body})
+    };
+    api.ok(
+        headers,
+        Method::POST,
+        "/crypto/requests",
+        upload(
+            &first,
+            json!({
+                "full-first":full, "partial-first":partial, "verified":direct, "forwards":full,
+                "equal":full, "legacy":legacy
+            }),
+        ),
+    )
+    .await;
+    let improved = api.ok(headers, Method::POST, "/crypto/requests", upload(&second, json!({
+        "full-first":partial, "partial-first":full, "verified":verified, "forwards":direct,
+        "equal":key(0, false, 2, "different-encryption"), "legacy":partial
+    }))).await;
+    assert_eq!(improved["count"], 6);
+    let unchanged = api
+        .ok(
+            headers,
+            Method::POST,
+            "/crypto/requests",
+            upload(
+                &first,
+                json!({
+                    "full-first":partial, "partial-first":legacy, "verified":direct, "forwards":full
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(unchanged, improved);
+    let path = format!("/crypto/backup/keys?version={version}");
+    let recovery = api.ok(headers, Method::GET, &path, Value::Null).await;
+    assert_eq!(
+        recovery["rooms"]["!room:llmn"]["sessions"],
+        json!({
+            "full-first":full, "partial-first":full, "verified":verified, "forwards":direct,
+            "equal":full, "legacy":legacy
+        })
+    );
+    api.ok(
+        headers,
+        Method::POST,
+        "/crypto/requests",
+        upload(&second, json!({"legacy":full})),
+    )
+    .await;
+    let recovery = api.ok(headers, Method::GET, &path, Value::Null).await;
+    assert_eq!(recovery["rooms"]["!room:llmn"]["sessions"]["legacy"], full);
+    drop(api);
+    f.close().await;
+}
+
 #[tokio::test]
 async fn recovery_and_backup_store_only_opaque_payloads() {
     let Some(f) = Fixture::new().await else {
@@ -1420,6 +1566,67 @@ async fn encrypted_node_handover_drains_checks_applied_and_requires_ready_or_for
     );
     let input = Uuid::new_v4();
     let queued = Uuid::new_v4();
+    let group = api
+        .ok(
+            h,
+            Method::POST,
+            "/chat/groups",
+            json!({
+                "requestId":Uuid::new_v4(),"name":"former scope","memberIds":[ai]
+            }),
+        )
+        .await;
+    let group: Uuid = serde_json::from_value(group["id"].clone()).unwrap();
+    let memory = Uuid::new_v4();
+    let mut blob = api.sealed(human, &dh, group, memory, 1);
+    blob["roomId"] = json!(connector::crypto::resource_room(
+        &ai.to_string(),
+        "memory",
+        Some(&group.to_string())
+    ));
+    api.sign_sealed(&mut blob);
+    api.ok(h,Method::PUT,&format!("/crypto/resources/{memory}"),json!({"requestId":Uuid::new_v4(),"deviceId":dh,"aiId":ai,"conversationId":group,"kind":"memory","expectedRevision":"0","sealed":blob,"sources":[],"tombstone":null})).await;
+    api.ok(
+        &hn,
+        Method::POST,
+        &format!("/crypto/resources/{memory}/applied"),
+        json!({"deviceId":dn,"revision":"1","status":"applied"}),
+    )
+    .await;
+    api.ok(
+        h,
+        Method::DELETE,
+        &format!("/chat/groups/{group}/members/{ai}"),
+        json!({"requestId":Uuid::new_v4(),"expectedRevision":"1"}),
+    )
+    .await;
+    assert_eq!(
+        api.call(
+            &hn,
+            Method::GET,
+            &format!("/crypto/resources?aiId={ai}&conversationId={group}&kind=memory"),
+            Value::Null
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        api.call(
+            &hn,
+            Method::POST,
+            &format!("/crypto/resources/{memory}/applied"),
+            json!({"deviceId":dn,"revision":"2","status":"applied"})
+        )
+        .await
+        .0,
+        404
+    );
+    let changes = "/node/consciousness/changes";
+    let old_cursor = api.ok(&hn, Method::GET, changes, Value::Null).await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     sqlx::query("INSERT INTO cloud_messages(id,conversation,sender,body) VALUES($1,$2,$3,'prior cloud input')").bind(input).bind(cid).bind(human).execute(&f.state.pool).await.unwrap();
     sqlx::query("INSERT INTO cloud_node_tasks(id,ai_id,conversation,input_id,input_revision,binding_version,expires_at,input_ids) VALUES($1,$2,$3,$4,1,1,now()+interval '1 hour',ARRAY[$4])").bind(queued).bind(ai).bind(cid).bind(input).execute(&f.state.pool).await.unwrap();
     let started = api
@@ -1462,6 +1669,41 @@ async fn encrypted_node_handover_drains_checks_applied_and_requires_ready_or_for
     )
     .await;
     api.ok(&hn,Method::PUT,"/crypto/backup",json!({"deviceId":dn,"expectedVersion":null,"version":version,"algorithm":"m.megolm_backup.v1.curve25519-aes-sha2","auth_data":{"public_key":"backup-public"}})).await;
+    let page = api
+        .ok(
+            &hn,
+            Method::GET,
+            &format!("{changes}?after={old_cursor}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(page["hasMore"], true);
+    assert!(
+        page["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["reason"] == "permission_revoked"
+                && change["conversationId"] == group.to_string())
+    );
+    assert_eq!(
+        api.call(&hn, Method::POST, "/node/handover-ready", ready.clone())
+            .await
+            .0,
+        409,
+        "receiving the revocation does not confirm the node saved its cleanup"
+    );
+    let cursor = page["cursor"].as_str().unwrap();
+    assert_ne!(cursor, old_cursor);
+    let ack = api
+        .ok(
+            &hn,
+            Method::GET,
+            &format!("{changes}?after={cursor}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(ack["hasMore"], false);
     api.ok(&hn, Method::POST, "/node/handover-ready", ready.clone())
         .await;
     let mut blob = api.sealed(human, &dh, cid, profile, 2);
@@ -1505,6 +1747,41 @@ async fn encrypted_node_handover_drains_checks_applied_and_requires_ready_or_for
         let out=api.ok(h,Method::POST,&format!("/ai/{ai}/node"),json!({"requestId":Uuid::new_v4(),"expectedBindingVersion":expected,"pairingCode":code,"force":force})).await;
         assert_eq!(out["bindingVersion"], index.to_string());
         assert_eq!(out["node"]["handoverState"], "active");
+        if index == 2 {
+            api.ok(
+                h,
+                Method::POST,
+                &format!("/ai/{ai}/node/handover"),
+                json!({"requestId":Uuid::new_v4(),"expectedBindingVersion":"2"}),
+            )
+            .await;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                format!("Bearer {nextsecret}").parse().unwrap(),
+            );
+            let page = api
+                .ok(
+                    &headers,
+                    Method::GET,
+                    &format!("{changes}?after={cursor}"),
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(page["hasMore"], true);
+            assert_ne!(page["cursor"], cursor);
+            let version: i64 = sqlx::query_scalar(
+                "SELECT binding_version FROM cloud_crypto_applied WHERE item_id=$1",
+            )
+            .bind(memory.to_string())
+            .fetch_one(&f.state.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                version, 1,
+                "the old binding's cursor cannot acknowledge cleanup for its successor"
+            );
+        }
     }
     assert_eq!(
         api.call(
@@ -2102,6 +2379,69 @@ async fn encrypted_uploads_recover_partial_files_and_fixed_id_retries() {
 }
 
 #[tokio::test]
+async fn history_scan_allows_chat_and_rejects_concurrent_changes_before_freeze() {
+    use tokio::time::{Duration, sleep, timeout};
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let api = Api::new(&f).await;
+    let (a, h) = &f.users[0];
+    let cid = conversation(&f, *a, f.users[1].0).await;
+    let other = conversation(&f, *a, f.users[2].0).await;
+    let device = registered(&api, h, *a).await;
+    let mut command = json!({"conversationId":cid});
+    for starting in [false, true] {
+        // Stall this schema's scan after its snapshot is established. Ordinary
+        // human-to-human sends do not need the contact-intents table.
+        let mut barrier = f.state.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE cloud_contact_intents IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *barrier)
+            .await
+            .unwrap();
+        let target = if starting { cid } else { other };
+        let write = async {
+            timeout(Duration::from_secs(10), async {
+                while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE relation='cloud_contact_intents'::regclass AND NOT granted)")
+                    .fetch_one(&f.state.pool).await.unwrap() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                api.ok(h,Method::POST,&format!("/chat/conversations/{target}/messages"),
+                    json!({"requestId":Uuid::new_v4(),"text":"while scanning"})).await;
+            }).await.expect("a history scan must not block chat writes");
+            barrier.rollback().await.unwrap();
+        };
+        let route = if starting {
+            "/crypto/history-migrations"
+        } else {
+            "/crypto/history-migrations/preview"
+        };
+        let ((status, response), ()) =
+            tokio::join!(api.call(h, Method::POST, route, command.clone()), write);
+        if starting {
+            assert_eq!(status, 409, "{response}");
+            assert!(
+                !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM cloud_history_migrations WHERE conversation=$1)"
+                )
+                .bind(cid)
+                .fetch_one(&f.state.pool)
+                .await
+                .unwrap()
+            );
+        } else {
+            assert_eq!(status, 200, "{response}");
+            assert_eq!(response["messageCount"], 0);
+            command = api.command(*a,"history.begin",json!({"conversationId":cid,"deviceId":device,
+                "requestId":Uuid::new_v4(),"expectedConversationRevision":response["conversationRevision"],
+                "sourceDigest":response["sourceDigest"],"localPendingResolved":true,
+                "backupDigest":"a".repeat(64),"recoveryDigest":"b".repeat(64)}));
+        }
+    }
+    api.task.abort();
+    f.close().await;
+}
+
+#[tokio::test]
 async fn history_conversion_preserves_identity_sources_readstate_and_private_backups() {
     let Some(f) = Fixture::new().await else {
         return;
@@ -2437,6 +2777,21 @@ async fn history_migration_freezes_content_but_allows_revocation_and_repreview()
     let device = registered(&api, ha, *a).await;
     let group=api.ok(ha,Method::POST,"/chat/groups",json!({"requestId":Uuid::new_v4(),"name":"migration conflict","memberIds":[f.users[1].0]})).await;
     let cid: Uuid = serde_json::from_value(group["id"].clone()).unwrap();
+    let removed = api
+        .ok(
+            ha,
+            Method::POST,
+            &format!("/chat/conversations/{cid}/messages"),
+            json!({"requestId":Uuid::new_v4(),"text":"retract before freeze"}),
+        )
+        .await;
+    let withdraw_path = format!(
+        "/chat/messages/{}/withdraw",
+        removed["id"].as_str().unwrap()
+    );
+    let withdraw = json!({"requestId":Uuid::new_v4(),"expectedRevision":"1"});
+    api.ok(ha, Method::POST, &withdraw_path, withdraw.clone())
+        .await;
     let message = api
         .ok(
             ha,
@@ -2475,6 +2830,10 @@ async fn history_migration_freezes_content_but_allows_revocation_and_repreview()
         )
         .await;
     let old_id = first["id"].as_str().unwrap();
+    assert_eq!(
+        api.ok(ha, Method::POST, &withdraw_path, withdraw).await["status"],
+        "withdrawn"
+    );
     assert_eq!(
         api.call(
             ha,
@@ -2532,7 +2891,12 @@ async fn history_migration_freezes_content_but_allows_revocation_and_repreview()
             Value::Null,
         )
         .await;
-    let entry = &list["items"][0];
+    let entry = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == mid.to_string())
+        .unwrap();
     let mut blob = api.sealed(*a, &device, cid, mid, 1);
     blob["eventId"] = json!(format!("${mid}.1.migration.{id}"));
     api.sign_sealed(&mut blob);

@@ -174,7 +174,7 @@ pub(super) async fn status(
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     if a.node.is_some() {
         return Err(AppError::forbidden());
     }
@@ -191,7 +191,7 @@ pub(super) async fn enroll(
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     if a.node.is_some() {
         return Err(AppError::forbidden());
     }

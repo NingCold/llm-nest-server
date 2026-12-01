@@ -40,7 +40,7 @@ fn account(s: &str) -> Result<Uuid> {
 fn digest(v: &Value) -> String {
     format!("{:x}", Sha256::digest(serde_json::to_vec(v).unwrap()))
 }
-pub(crate) async fn actor(s: &AppState, h: &HeaderMap, tx: &mut Tx<'_>) -> Result<Actor> {
+pub(crate) async fn actor(h: &HeaderMap, tx: &mut Tx<'_>) -> Result<Actor> {
     let a = if h.contains_key("authorization") {
         let n = nodes::authenticate(tx, h).await?;
         Actor {
@@ -49,7 +49,7 @@ pub(crate) async fn actor(s: &AppState, h: &HeaderMap, tx: &mut Tx<'_>) -> Resul
         }
     } else {
         Actor {
-            id: auth::authenticate(s, h).await?.id,
+            id: auth::authenticate_on(&mut **tx, h).await?.id,
             node: None,
         }
     };
@@ -99,7 +99,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 async fn conversations(State(s): State<Arc<AppState>>, h: HeaderMap) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     let n = a.node.as_ref().ok_or_else(AppError::forbidden)?;
     let ids: Vec<Uuid> = sqlx::query_scalar("SELECT c.id FROM cloud_conversations c JOIN cloud_members m ON m.conversation=c.id WHERE m.account_id=$1 AND c.crypto_enabled ORDER BY c.id")
         .bind(n.ai).fetch_all(&mut *tx).await?;
@@ -129,7 +129,7 @@ async fn register(
     }
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM cloud_crypto_devices WHERE account_id=$1 AND device_id=$2)",
     )
@@ -154,7 +154,7 @@ async fn devices(
     Query(q): Query<DeviceQuery>,
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     let target = q.account_id.unwrap_or(a.id);
     let rows =
         sqlx::query("SELECT * FROM cloud_crypto_devices WHERE account_id=$1 ORDER BY created_at")
@@ -174,7 +174,7 @@ async fn revoke(
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     let target = q.account_id.unwrap_or(a.id);
     if a.node.is_none() {
         if v["accountId"] != target.to_string() || v["target"] != id {
@@ -238,7 +238,7 @@ async fn request(
     let fp = digest(&json!([v.kind, v.body]));
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     device(&mut tx, &a, &v.device_id).await?;
     if matches!(v.kind.as_str(), "keysBackup" | "signatures") {
         authority::proof(
@@ -791,6 +791,33 @@ async fn signatures(tx: &mut Tx<'_>, a: &Actor, v: &Value) -> Result<Value> {
     }
     Ok(json!({"failures":{}}))
 }
+#[derive(Deserialize)]
+struct BackupQuality {
+    is_verified: bool,
+    first_message_index: u64,
+    forwarded_count: u64,
+}
+impl BackupQuality {
+    fn rank(&self) -> (std::cmp::Reverse<u64>, bool, std::cmp::Reverse<u64>) {
+        use std::cmp::Reverse;
+        (
+            Reverse(self.first_message_index),
+            self.is_verified,
+            Reverse(self.forwarded_count),
+        )
+    }
+}
+fn improves_backup(old: &Value, new: &Value) -> bool {
+    let Ok(new) = BackupQuality::deserialize(new) else {
+        return false;
+    };
+    match BackupQuality::deserialize(old) {
+        Ok(old) => new.rank() > old.rank(),
+        // The recoverable range of a legacy copy is unknown. A complete session cannot
+        // lose any of its indices; also preserve any explicit verified status it had.
+        Err(_) => new.first_message_index == 0 && (old["is_verified"] != true || new.is_verified),
+    }
+}
 async fn backup(tx: &mut Tx<'_>, a: &Actor, v: &Value) -> Result<Value> {
     let version = uid(field(v, "version")?)?;
     let exists: bool = sqlx::query_scalar(
@@ -803,24 +830,40 @@ async fn backup(tx: &mut Tx<'_>, a: &Actor, v: &Value) -> Result<Value> {
     if !exists {
         return Err(AppError::conflict("历史密钥备份版本已变化"));
     }
+    let mut changed = false;
     for (room, body) in v["rooms"]
         .as_object()
         .ok_or_else(|| AppError::bad("备份房间无效"))?
     {
-        for (session, data) in body["sessions"]
+        let sessions = body["sessions"]
             .as_object()
-            .ok_or_else(|| AppError::bad("备份会话无效"))?
-        {
-            sqlx::query("INSERT INTO cloud_crypto_backup_sessions VALUES($1,$2,$3,$4,$5) ON CONFLICT(account_id,version,room_id,session_id) DO UPDATE SET session_data=$5").bind(a.id).bind(version).bind(room).bind(session).bind(data).execute(&mut **tx).await?;
+            .ok_or_else(|| AppError::bad("备份会话无效"))?;
+        if sessions.values().any(|v| !v["session_data"].is_object()) {
+            return Err(AppError::bad("备份会话缺少密文对象"));
+        }
+        // All backup writes share the request transaction lock. Only compare sessions in
+        // this batch, and leave the opaque ciphertext of equal or better backups untouched.
+        let ids: Vec<&str> = sessions.keys().map(String::as_str).collect();
+        let existing = sqlx::query("SELECT session_id,session_data FROM cloud_crypto_backup_sessions WHERE account_id=$1 AND version=$2 AND room_id=$3 AND session_id=ANY($4)")
+            .bind(a.id).bind(version).bind(room).bind(ids).fetch_all(&mut **tx).await?;
+        let mut updates = sessions.clone();
+        for row in existing {
+            let id: String = row.get("session_id");
+            if !improves_backup(&row.get("session_data"), &sessions[&id]) {
+                updates.remove(&id);
+            }
+        }
+        if !updates.is_empty() {
+            sqlx::query("INSERT INTO cloud_crypto_backup_sessions(account_id,version,room_id,session_id,session_data) SELECT $1,$2,$3,key,value FROM jsonb_each($4) ON CONFLICT(account_id,version,room_id,session_id) DO UPDATE SET session_data=EXCLUDED.session_data")
+                .bind(a.id).bind(version).bind(room).bind(Value::Object(updates)).execute(&mut **tx).await?;
+            changed = true;
         }
     }
-    sqlx::query(
-        "UPDATE cloud_crypto_backups SET revision=revision+1 WHERE account_id=$1 AND version=$2",
-    )
-    .bind(a.id)
-    .bind(version)
-    .execute(&mut **tx)
-    .await?;
+    if changed {
+        sqlx::query("UPDATE cloud_crypto_backups SET revision=revision+1 WHERE account_id=$1 AND version=$2")
+            .bind(a.id).bind(version).execute(&mut **tx).await?;
+        crate::handover::changed(tx, a.id).await?;
+    }
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM cloud_crypto_backup_sessions WHERE account_id=$1 AND version=$2",
     )
@@ -835,7 +878,6 @@ async fn backup(tx: &mut Tx<'_>, a: &Actor, v: &Value) -> Result<Value> {
     .bind(version)
     .fetch_one(&mut **tx)
     .await?;
-    crate::handover::changed(tx, a.id).await?;
     Ok(json!({"count":count,"etag":rev.to_string()}))
 }
 #[derive(Deserialize)]
@@ -852,7 +894,7 @@ async fn sync(
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     device(&mut tx, &a, &q.device_id).await?;
     let after: i64 = q
         .after
@@ -955,7 +997,7 @@ async fn backup_read(
     Query(q): Query<BackupVersion>,
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     let r = sqlx::query(
         "SELECT * FROM cloud_crypto_backups WHERE account_id=$1 AND ($2::uuid IS NULL OR version=$2) ORDER BY created_at DESC LIMIT 1",
     )
@@ -974,7 +1016,7 @@ async fn backup_save(
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     device(&mut tx, &a, field(&v, "deviceId")?).await?;
     authority::command(&mut tx, &a, "backup", &v).await?;
     publish_backup(&mut tx, &a, &v).await?;
@@ -983,8 +1025,8 @@ async fn backup_save(
     Ok(Json(json!({"version":v["version"]})))
 }
 async fn publish_backup(tx: &mut Tx<'_>, a: &Actor, v: &Value) -> Result<()> {
-    let version = uid(field(&v, "version")?)?;
-    let algorithm = field(&v, "algorithm")?;
+    let version = uid(field(v, "version")?)?;
+    let algorithm = field(v, "algorithm")?;
     if algorithm != "m.megolm_backup.v1.curve25519-aes-sha2" || !v["auth_data"].is_object() {
         return Err(AppError::bad("历史密钥备份格式无效"));
     }
@@ -1043,7 +1085,7 @@ async fn backup_keys(
     Query(q): Query<BackupVersion>,
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     let version:Uuid=sqlx::query_scalar("SELECT version FROM cloud_crypto_backups WHERE account_id=$1 AND ($2::uuid IS NULL OR version=$2) ORDER BY created_at DESC LIMIT 1").bind(a.id).bind(q.version).fetch_optional(&mut *tx).await?.ok_or_else(AppError::not_found)?;
     let rows=sqlx::query("SELECT room_id,session_id,session_data FROM cloud_crypto_backup_sessions WHERE account_id=$1 AND version=$2").bind(a.id).bind(version).fetch_all(&mut *tx).await?;
     let mut out = json!({"rooms":{}});
@@ -1063,7 +1105,7 @@ async fn recovery_read(
     Query(q): Query<BackupVersion>,
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     let r = sqlx::query("SELECT version,ciphertext FROM cloud_crypto_recovery WHERE account_id=$1 AND $2::uuid IS NULL UNION ALL SELECT version,ciphertext FROM cloud_crypto_recovery_history WHERE account_id=$1 AND version=$2::uuid::text")
         .bind(a.id).bind(q.version)
         .fetch_optional(&mut *tx)
@@ -1091,7 +1133,7 @@ async fn recovery_save(
     }
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     device(&mut tx, &a, field(&v, "deviceId")?).await?;
     authority::command(&mut tx, &a, "recovery", &v).await?;
     if a.node.is_none() {
@@ -1252,7 +1294,7 @@ async fn enable(
 ) -> Result<Json<Value>> {
     let mut tx = s.pool.begin().await?;
     nodes::lock(&mut tx).await?;
-    let a = actor(&s, &h, &mut tx).await?;
+    let a = actor(&h, &mut tx).await?;
     if a.node.is_some() {
         return Err(AppError::forbidden());
     }

@@ -1705,6 +1705,12 @@ async fn summary_confirmations_metadata_only_idempotence_and_late_ready_fenced()
             .json(&start),
     )
     .await;
+    value(
+        f.human(0, Method::POST, &format!("/ai/{aid}/node/handover"))
+            .json(&json!({"requestId":Uuid::new_v4(),"expectedBindingVersion":"1"})),
+    )
+    .await;
+    // A previously confirmed run can recover its original receipt during draining.
     assert_eq!(
         receipt,
         value(
@@ -1760,6 +1766,31 @@ async fn summary_confirmations_metadata_only_idempotence_and_late_ready_fenced()
     assert_eq!(tasks, 0);
     let mut second = start.clone();
     second["requestId"] = json!(Uuid::new_v4());
+    for state in ["draining", "ready"] {
+        if state == "ready" {
+            sqlx::query("UPDATE cloud_ai_bindings SET handover_state='ready' WHERE ai_id=$1")
+                .bind(aid.parse::<Uuid>().unwrap())
+                .execute(&f.state.pool)
+                .await
+                .unwrap();
+        }
+        let response = f
+            .node(&secret, Method::POST, "/node/summaries/start")
+            .json(&second)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "node_draining"
+        );
+    }
+    value(
+        f.human(0, Method::POST, &format!("/ai/{aid}/node/handover/cancel"))
+            .json(&json!({"requestId":Uuid::new_v4(),"expectedBindingVersion":"1"})),
+    )
+    .await;
     let other = value(
         f.node(&secret, Method::POST, "/node/summaries/start")
             .json(&second),
@@ -1824,12 +1855,19 @@ async fn consciousness_history_full_pagination_and_stable_change_cursor() {
     assert_eq!(first["changes"].as_array().unwrap().len(), 200);
     assert_eq!(first["hasMore"], true);
     let cursor = first["cursor"].as_str().unwrap();
-    let next = value(f.node(
-        &secret,
-        Method::GET,
-        &format!("/node/consciousness/changes?after={cursor}"),
-    ))
-    .await;
+    let mut writer = f.state.pool.begin().await.unwrap();
+    lock(&mut writer).await.unwrap();
+    let next = tokio::time::timeout(
+        Duration::from_secs(5),
+        value(f.node(
+            &secret,
+            Method::GET,
+            &format!("/node/consciousness/changes?after={cursor}"),
+        )),
+    )
+    .await
+    .expect("ordinary source polling must not wait for a writer");
+    writer.rollback().await.unwrap();
     assert_eq!(next["changes"].as_array().unwrap().len(), 1);
     assert_eq!(next["hasMore"], false);
     let (new_secret, _, _) = f.bind_ai(aid, "1").await;
@@ -1863,6 +1901,167 @@ async fn ready_now(f: &Fixture) {
         .await
         .unwrap();
 }
+#[tokio::test]
+async fn cloud_direct_merge_stops_at_an_explicit_reply() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let ai = f.ai().await;
+    let aid = ai["account"]["id"].as_str().unwrap();
+    f.bind_ai(aid, "0").await;
+    let cid = f.conversation(aid).await;
+    let conversation = cid.parse::<Uuid>().unwrap();
+    let first = f.send(&cid, "A").await;
+    sqlx::query(
+        "UPDATE cloud_node_tasks SET not_before=now()+interval '1 hour' WHERE conversation=$1",
+    )
+    .bind(conversation)
+    .execute(&f.state.pool)
+    .await
+    .unwrap();
+    let reply = value(
+        f.human(
+            0,
+            Method::POST,
+            &format!("/chat/conversations/{cid}/messages"),
+        )
+        .json(&json!({"requestId":Uuid::new_v4(),"text":"B","replyTo":first["id"]})),
+    )
+    .await;
+    let third = f.send(&cid, "C").await;
+    sqlx::query("UPDATE cloud_node_tasks SET not_before=now()+interval '1 hour' WHERE input_id=$1")
+        .bind(third["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let fourth = f.send(&cid, "D").await;
+    let batches: Vec<Value> = sqlx::query_scalar(
+        "SELECT trigger->'inputIds' FROM cloud_node_tasks WHERE conversation=$1 ORDER BY queue_position",
+    )
+    .bind(conversation)
+    .fetch_all(&f.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        batches,
+        vec![
+            json!([first["id"]]),
+            json!([reply["id"]]),
+            json!([third["id"], fourth["id"]])
+        ]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn cloud_unbound_nodes_do_not_reserve_group_turns() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let first = f.ai().await;
+    let second = f.ai().await;
+    let mut ids = [
+        first["account"]["id"].as_str().unwrap(),
+        second["account"]["id"].as_str().unwrap(),
+    ];
+    ids.sort();
+    // Rotation would select the smaller id first if it did not filter unbound AIs.
+    let [unbound, bound] = ids;
+    let (secret, _, binding) = f.bind_ai(bound, "0").await;
+    assert_eq!(binding["node"]["online"], false);
+    let group = value(
+        f.human(0, Method::POST, "/chat/groups")
+            .json(&json!({"requestId":Uuid::new_v4(),"name":"Bound nodes","memberIds":ids})),
+    )
+    .await;
+    let cid = group["id"].as_str().unwrap();
+    let policy = json!({"mode":"limitedAuto","directMergeMs":800,"maxConsecutiveAi":3,"maxBoutCalls":12,"maxDailyCalls":48,"idleSeconds":300});
+    value(
+        f.human(
+            0,
+            Method::PUT,
+            &format!("/chat/conversations/{cid}/participation"),
+        )
+        .json(&json!({"requestId":Uuid::new_v4(),"expectedRevision":"1","policy":policy})),
+    )
+    .await;
+    let automatic = f.send(cid, "Any thoughts?").await;
+    assert_eq!(automatic["aiResponses"].as_array().unwrap().len(), 1);
+    assert_eq!(automatic["aiResponses"][0]["aiId"], bound);
+    let explicit = value(
+        f.human(
+            0,
+            Method::POST,
+            &format!("/chat/conversations/{cid}/messages"),
+        )
+        .json(&json!({"requestId":Uuid::new_v4(),"text":"Both","mentions":[unbound,bound]})),
+    )
+    .await;
+    assert_eq!(explicit["aiResponses"].as_array().unwrap().len(), 1);
+    assert_eq!(explicit["aiResponses"][0]["aiId"], bound);
+    let (task, request) = f.prepare(&secret).await;
+    assert_eq!(task["trigger"]["messageId"], explicit["id"]);
+    value(
+        f.node(
+            &secret,
+            Method::POST,
+            &format!("/node/tasks/{}/start", task["id"].as_str().unwrap()),
+        )
+        .json(&request),
+    )
+    .await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn cloud_unbound_contact_waits_for_binding_and_legacy_queue_is_retired() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let ai = f.ai().await;
+    let aid = ai["account"]["id"].as_str().unwrap();
+    let cid = f.conversation(aid).await;
+    let msg = f.send(&cid, "Pre-binding message").await;
+    assert_eq!(msg["aiResponses"], json!([]));
+    let legacy = Uuid::new_v4();
+    sqlx::query("INSERT INTO cloud_node_tasks(id,ai_id,conversation,input_id,input_revision,binding_version,expires_at,input_ids) VALUES($1,$2,$3,$4,1,0,now()+interval '5 minutes',ARRAY[$4])")
+        .bind(legacy).bind(aid.parse::<Uuid>().unwrap()).bind(cid.parse::<Uuid>().unwrap())
+        .bind(msg["id"].as_str().unwrap().parse::<Uuid>().unwrap()).execute(&f.state.pool).await.unwrap();
+    recover(&f.state.pool).await.unwrap();
+    let retired = sqlx::query("SELECT state,error_code FROM cloud_node_tasks WHERE id=$1")
+        .bind(legacy)
+        .fetch_one(&f.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(retired.get::<String, _>("state"), "cancelled");
+    assert_eq!(retired.get::<String, _>("error_code"), "node_unbound");
+    enable_contacts(&f, &cid).await;
+    let intent = contact(&f, &cid, aid, 60).await;
+    let now = chrono::Utc::now();
+    let short = value(f.human(0, Method::POST, &format!("/chat/conversations/{cid}/contact-intents"))
+        .json(&json!({"requestId":Uuid::new_v4(),"aiId":aid,"content":"Short window","dueAt":now+chrono::Duration::seconds(10),"expiresAt":now+chrono::Duration::seconds(30),"utcOffsetMinutes":0}))).await;
+    let due = chrono::Utc::now() + chrono::Duration::minutes(2);
+    crate::participation::tick(&f.state.pool, due)
+        .await
+        .unwrap();
+    let pending = participation_view(&f, &cid).await;
+    let intents = pending["intents"].as_array().unwrap();
+    let waiting = intents.iter().find(|i| i["id"] == intent["id"]).unwrap();
+    assert_eq!(waiting["status"], "pending");
+    assert!(waiting["taskId"].is_null());
+    let expired = intents.iter().find(|i| i["id"] == short["id"]).unwrap();
+    assert_eq!(expired["status"], "expired");
+    assert!(expired["taskId"].is_null());
+    let (secret, _, _) = f.bind_ai(aid, "0").await;
+    crate::participation::tick(&f.state.pool, due)
+        .await
+        .unwrap();
+    let tasks = value(f.node(&secret, Method::GET, "/node/tasks")).await;
+    assert_eq!(tasks.as_array().unwrap().len(), 1);
+    assert_eq!(tasks[0]["trigger"]["intentId"], intent["id"]);
+    f.close().await;
+}
+
 #[tokio::test]
 async fn cloud_direct_merge_twenty_required_sources_and_source_invalidation() {
     let Some(f) = Fixture::new().await else {
